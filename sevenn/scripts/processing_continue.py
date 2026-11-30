@@ -157,6 +157,7 @@ def processing_continue(config: Dict[str, Any]):
 
     # for backward compat.
     config.update({KEY._NORMALIZE_SPH: config_cp[KEY._NORMALIZE_SPH]})
+    config.update({KEY._DIELECTRIC_L2: config_cp[KEY._DIELECTRIC_L2]})
 
     from_epoch = checkpoint['epoch']
     optimizer_state_dict_cp = (

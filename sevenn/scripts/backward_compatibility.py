@@ -38,6 +38,10 @@ def patch_old_config(config):
         if KEY._NORMALIZE_SPH not in config:
             config[KEY._NORMALIZE_SPH] = False
 
+    # written before the dielectric head kept l=2 features: scalars-only last layer
+    if KEY._DIELECTRIC_L2 not in config:
+        config[KEY._DIELECTRIC_L2] = False
+
     return config
 
 

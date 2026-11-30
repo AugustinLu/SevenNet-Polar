@@ -573,6 +573,13 @@ def build_E3_equivariant_model(
                     # We need at least L=1 and L=2 for vectors and tensors.
                     lmax_node = max(lmax_node, 2)
                     parity_mode = 'full'
+                elif config.get(KEY.IS_TRAIN_DIELECTRIC, False) and config.get(
+                    KEY._DIELECTRIC_L2, True
+                ):
+                    # the dielectric head reads 0e and 2e; with scalars only its
+                    # anisotropic part had no input and was always zero
+                    lmax_node = 2
+                    parity_mode = 'even'
                 else:
                     lmax_node = 0
                     parity_mode = 'even'

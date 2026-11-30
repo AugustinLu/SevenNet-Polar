@@ -210,4 +210,48 @@ def test_modal_num_params(cf, ref):
     assert param == ref, f'ref: {ref} != given: {param}'
 
 
+def _dielectric_head(model):
+    return model._modules['predict_dielectric'].linear
+
+
+def test_dielectric_head_gets_l2_features():
+    """Without is_train_bec the last layer used to keep scalars only, so the
+    anisotropic (2e) part of the dielectric head had no input and was always 0."""
+    torch.manual_seed(0)
+    model = get_model({'is_train_dielectric': True, 'is_train_bec': False})
+    lin = _dielectric_head(model)
+    assert any(ir.l == 2 and ir.p == 1 for _, ir in lin.irreps_in)
+    out = lin(torch.randn(3, lin.irreps_in.dim))
+    assert out[:, 1:].abs().max() > 0  # 1x0e + 1x2e: the 2e part is nonzero
+
+
+def test_dielectric_l2_off_for_old_checkpoints():
+    """A checkpoint config written before _dielectric_l2 existed keeps the
+    scalar-only last layer, so its weights still load."""
+    import sevenn
+    import sevenn._keys as KEY
+    from sevenn._const import DEFAULT_E3_EQUIVARIANT_MODEL_CONFIG
+    from sevenn.scripts.backward_compatibility import patch_old_config
+
+    assert DEFAULT_E3_EQUIVARIANT_MODEL_CONFIG[KEY._DIELECTRIC_L2] is True
+    old = get_model(
+        {'is_train_dielectric': True, 'is_train_bec': False,
+         KEY._DIELECTRIC_L2: False}
+    )
+    assert all(ir.l == 0 for _, ir in _dielectric_head(old).irreps_in)
+
+    cf = get_model_config()
+    cf.update({'is_train_dielectric': True, 'is_train_bec': False,
+               'version': sevenn.__version__})
+    cf = patch_old_config(cf)
+    assert cf[KEY._DIELECTRIC_L2] is False
+    rebuilt = build_E3_equivariant_model(cf, parallel=False)
+    rebuilt.load_state_dict(old.state_dict(), strict=True)
+
+    cf = get_model_config()
+    cf.update({'version': sevenn.__version__, KEY._DIELECTRIC_L2: True})
+    # new checkpoints keep it
+    assert patch_old_config(cf)[KEY._DIELECTRIC_L2] is True
+
+
 # TODO: test_irreps, test_gard, test_equivariance
