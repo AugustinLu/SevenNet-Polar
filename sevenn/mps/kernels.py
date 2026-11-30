@@ -298,9 +298,10 @@ def _first_order_only():
     if torch.is_grad_enabled():  # create_graph=True
         raise RuntimeError(
             'fused Metal kernels of linear and gate layers have first derivatives '
-            'only in eval mode. For second derivatives use train mode, whose '
-            'PyTorch path for those layers has derivatives to any order, or '
-            'SEVENN_DISABLE_MPS=1.'
+            'only in eval mode. Second derivatives need train mode '
+            '(model.train()), whose PyTorch path for those layers has derivatives '
+            'to any order; in eval mode the force head keeps no graph to '
+            'differentiate, on any device.'
         )
 
 
