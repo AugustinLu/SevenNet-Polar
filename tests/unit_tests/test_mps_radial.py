@@ -106,9 +106,10 @@ def test_metal4_matmul_equals_torch(mkn, monkeypatch):
 @needs_mps
 @pytest.mark.parametrize('kn', [(8, 64), (64, 64), (64, 960), (960, 64), (64, 96)])
 def test_metal4_matmul_bit_identical_on_radial_shapes(kn, monkeypatch):
-    """On the shapes of the radial networks (60,446 edges: PM-S at 768 atoms) the
-    kernel gives PyTorch's float32 result bit for bit, also through a view with a
-    storage offset. This is a property of these shapes, not of every product."""
+    """On the shapes of the radial networks (60,446 edges: SevenNet-PM-S at 768
+    atoms) the kernel gives PyTorch's float32 result bit for bit, also through a
+    view with a storage offset. This is a property of these shapes, not of every
+    product."""
     _forced_mm_lib(monkeypatch)
     k, n = kn
     torch.manual_seed(6)
