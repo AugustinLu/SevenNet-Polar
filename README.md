@@ -196,6 +196,20 @@ If you use the Apple GPU kernels (`device='mps'`), please also cite the version 
 }
 ```
 
+The chunked radial weights of the Apple GPU path (`SEVENN_MPS_RADIAL_CHUNK`) use the scheme of LeChunk, which runs the radial networks of SevenNet chunk by chunk on NVIDIA GPUs, training included ([GitHub](https://github.com/AugustinLu/lechunk), [Zenodo](https://doi.org/10.5281/zenodo.24716175)). If you use them, please also cite:
+
+```bib
+@software{lu_lechunk_2026,
+	title = {LeChunk: exact chunked radial networks for SevenNet},
+	version = {0.1.0},
+	publisher = {Zenodo},
+	doi = {10.5281/zenodo.24716175},
+	url = {https://github.com/AugustinLu/lechunk},
+	author = {Lu, Anh Khoa Augustin},
+	year = {2026},
+}
+```
+
 To cite the code without a specific version, use the DOI that covers all versions: [10.5281/zenodo.21334101](https://doi.org/10.5281/zenodo.21334101). `CITATION.cff` gives the same information to GitHub's "Cite this repository".
 
 If you use the base SevenNet code, please cite the original [paper](https://pubs.acs.org/doi/full/10.1021/acs.jctc.4c00190):
