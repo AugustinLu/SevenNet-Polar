@@ -128,6 +128,20 @@ documentation of field MD and of the Apple GPU limits. The optimizations planned
   device, kernels)`. The docs page, the examples and the tutorials give the same PyTorch versions
   (2.7 or later for the fused kernels; this release tested on 2.14 and 2.15).
 
+### Fixed after the release (2026-11-30; version number unchanged)
+- **Dielectric head without Born charges.** A model trained with `is_train_dielectric` but not
+  `is_train_bec` kept only scalars in its last layer, so the anisotropic part of the predicted
+  dielectric tensor had no input and was always zero. The last layer now keeps the l <= 2 even
+  features for the dielectric head. Checkpoints written before keep their layout (model key
+  `_dielectric_l2`, false when a checkpoint lacks it), so they load as before and still predict an
+  isotropic tensor: retrain them to get the anisotropic part.
+- **Second-derivative error of the Apple GPU linear and gate kernels** now points to train mode
+  (`model.train()`), the only mode in which the force head keeps a graph to differentiate. It
+  suggested `SEVENN_DISABLE_MPS=1`, which gives no second derivatives in eval mode.
+- **Comments on the Born-charge convention** (`FieldCalculator`, LAMMPS pair styles) no longer name
+  a file that is not in this package.
+- **`AGENTS.md`**: notes for coding agents and people who run or change SevenNet-Polar.
+
 ## [SevenNet-Polar 0.3.2] - 2026-11-13
 Bug fix for training and `sevenn inference` on the Apple GPU.
 
