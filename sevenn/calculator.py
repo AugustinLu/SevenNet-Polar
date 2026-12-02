@@ -312,15 +312,8 @@ class SevenNetCalculator(Calculator):
                 )
             return 0
         if apple and not asked:
-            from sevenn.mps import chunked
-
-            if chunked.chunk_from_env():  # '', '0' and 'off' mean no chunking
-                warnings.warn(
-                    'SEVENN_MPS_RADIAL_CHUNK is set: exact radial networks with '
-                    'chunking, as in 0.3.4. Radial tables (the default without it) '
-                    'need no chunking: unset it, or pass radial_table=True'
-                )
-                return 0
+            # SEVENN_MPS_RADIAL_CHUNK does not change this: chunking applies to what
+            # is not tabulated (training, radial_table=False)
             return table.tabulate(self.model, knots, r_min)
         if file_type == 'model_instance':  # the caller's model stays as given
             try:

@@ -625,32 +625,35 @@ def test_default_tables_only_where_the_kernels_run(monkeypatch):
 
 
 @needs_mps
-def test_chunking_variable_keeps_the_exact_networks_by_default(monkeypatch):
-    """SEVENN_MPS_RADIAL_CHUNK set (a 0.3.4 setting): the default keeps exact
-    networks and chunking, with a warning; an explicit radial_table=True tabulates
-    and warns that the variable does not apply."""
+def test_tables_and_chunking_go_together(monkeypatch):
+    """SEVENN_MPS_RADIAL_CHUNK set: the default still tabulates every convolution
+    (none chunked, no warning about the variable); radial_table=False gives the exact
+    networks, chunked; the forces agree."""
+    import warnings
+
     from sevenn.calculator import SevenNetCalculator
     from sevenn.nn.radial_table import RadialTable
 
     monkeypatch.delenv('SEVENN_MPS_RADIAL_TABLE', raising=False)
     monkeypatch.delenv('SEVENN_DISABLE_MPS', raising=False)
     monkeypatch.setenv('SEVENN_MPS_RADIAL_CHUNK', 'on')
-    with pytest.warns(UserWarning, match='exact radial networks with chunking'):
-        calc = SevenNetCalculator('7net-0', device='mps')
-    rep = mps.report(calc.model)
-    assert (
-        calc.radial_knots == 0
-        and 'conv_radial_table' not in rep
-        and rep['conv_radial_chunked'] == 5
-    )
-    with pytest.warns(UserWarning, match='does not apply'):
-        calc = SevenNetCalculator('7net-0', device='mps', radial_table=True)
-    rep = mps.report(calc.model)
-    assert rep['conv_radial_table'] == 5 and rep.get('conv_radial_chunked', 0) == 0
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        tab = SevenNetCalculator('7net-0', device='mps')
+    assert not any('SEVENN_MPS_RADIAL_CHUNK' in str(x.message) for x in w)
+    rep = mps.report(tab.model)
+    assert tab.radial_knots == 511 and rep['conv_radial_table'] == 5
+    assert rep.get('conv_radial_chunked', 0) == 0
     assert all(
-        isinstance(calc.model._modules[f'{i}_convolution'].weight_nn, RadialTable)
+        isinstance(tab.model._modules[f'{i}_convolution'].weight_nn, RadialTable)
         for i in range(5)
     )
+    exact = SevenNetCalculator('7net-0', device='mps', radial_table=False)
+    rep = mps.report(exact.model)
+    assert 'conv_radial_table' not in rep and rep['conv_radial_chunked'] == 5
+    f_tab, f_ex = _forces(tab), _forces(exact)
+    tol = 1e-4 * max(1.0, float(f_ex.abs().max()))
+    assert float((f_tab - f_ex).abs().max()) < tol
 
 
 @needs_mps
@@ -776,14 +779,13 @@ def _forces(calc, at=None):
 @needs_mps
 @pytest.mark.parametrize(
     'value, tables',
-    [('', True), ('0', True), ('off', True), ('on', False), ('auto', False)],
+    [('', True), ('0', True), ('off', True), ('on', True), ('auto', True)],
 )
 def test_chunk_values_that_mean_off_keep_the_default_tables(
     value, tables, monkeypatch
 ):
-    """SEVENN_MPS_RADIAL_CHUNK as mps_chunked reads it: '', '0' and 'off' mean no
-    chunking, so the default tables stay (and no warning); 'on' and 'auto' keep
-    the exact networks and chunking."""
+    """Every value of SEVENN_MPS_RADIAL_CHUNK keeps the default tables, without a
+    warning about the variable: chunking applies to what is not tabulated."""
     import warnings
 
     from sevenn.calculator import SevenNetCalculator
@@ -795,7 +797,7 @@ def test_chunk_values_that_mean_off_keep_the_default_tables(
         warnings.simplefilter('always')
         calc = SevenNetCalculator('7net-0', device='mps')
     chunk_warned = any('SEVENN_MPS_RADIAL_CHUNK' in str(x.message) for x in w)
-    assert (calc.radial_knots == 511) == tables and chunk_warned == (not tables)
+    assert (calc.radial_knots == 511) == tables and not chunk_warned
     assert ('conv_radial_table' in mps.report(calc.model)) == tables
 
 

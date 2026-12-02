@@ -834,18 +834,8 @@ def enable(model, parts='all') -> Dict[str, int]:
         isinstance(m, FusedConvolution) and isinstance(m.weight_nn, RadialTable)
         for m in model.modules()
     )
-    if n_table:
+    if n_table:  # chunking (below) skips them: no per-edge weights to chunk
         report['conv_radial_table'] = n_table
-        if os.environ.get('SEVENN_MPS_RADIAL_CHUNK', '').strip().lower() not in (
-            '',
-            '0',
-            'off',
-        ):
-            warnings.warn(
-                f'SEVENN_MPS_RADIAL_CHUNK does not apply to the {n_table} '
-                'convolutions with radial tables (no per-edge weights to chunk); '
-                'radial_table=False keeps the exact networks and chunking'
-            )
     # opt-in (SEVENN_MPS_RADIAL_CHUNK): chunked radial weights, sevenn/mps/chunked.py
     if (
         report['conv_fused']

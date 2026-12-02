@@ -16,8 +16,10 @@ radial_r_min=...), upstream's argument names):
   path) whose radial networks can be tabulated, for the convolutions that run the
   fused kernels (decided after the model is switched); a model instance, the
   reference e3nn code (SEVENN_DISABLE_MPS=1) and other devices keep the exact
-  networks. With SEVENN_MPS_RADIAL_CHUNK set (on, auto or a number) the default
-  keeps the exact networks and chunking (0.3.4).
+  networks. SEVENN_MPS_RADIAL_CHUNK does not change this: tables and chunking go
+  together, chunking applying to what is not tabulated (training, which keeps the
+  exact networks; radial_table=False; a convolution whose table kernels do not
+  compile).
 - radial_table=True: every convolution, on any device (a model instance is copied
   first). False: exact networks.
 - On the Apple GPU the environment variable SEVENN_MPS_RADIAL_TABLE is read when
