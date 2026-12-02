@@ -45,6 +45,33 @@ def patch_old_config(config):
     return config
 
 
+def keep_checkpoint_layout(config, config_cp) -> bool:
+    """Copy the keys that decide a model's layout from a checkpoint's config into
+    `config`, before a model built from `config` receives the checkpoint's weights
+    (continued training, fine-tuning, appending a modality). A checkpoint trained
+    without a dielectric head has a scalar-only last layer (unless it trained Born
+    charges), whatever its `_dielectric_l2` says, so a dielectric head added to it
+    keeps that layout. Returns True when the dielectric head of `config` will then
+    predict an isotropic tensor."""
+    config[KEY._NORMALIZE_SPH] = config_cp.get(KEY._NORMALIZE_SPH, True)
+    l2 = bool(config_cp.get(KEY._DIELECTRIC_L2, False)) and bool(
+        config_cp.get(KEY.IS_TRAIN_DIELECTRIC, False)
+    )
+    config[KEY._DIELECTRIC_L2] = l2
+    return (
+        bool(config.get(KEY.IS_TRAIN_DIELECTRIC, False))
+        and not config.get(KEY.IS_TRAIN_BEC, False)
+        and not l2
+    )
+
+
+ISOTROPIC_DIELECTRIC = (
+    'The checkpoint has a scalar-only last layer, which is kept so that its weights '
+    'load: the dielectric head predicts an isotropic tensor. Train from scratch for '
+    'an anisotropic one.'
+)
+
+
 def map_old_model(old_model_state_dict):
     """
     For compatibility with old namings (before 'correct' branch merged 2404XX)

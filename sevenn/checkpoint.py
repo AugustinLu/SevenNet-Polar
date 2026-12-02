@@ -493,6 +493,8 @@ class SevenNetCheckpoint:
             KEY.CHEMICAL_SPECIES_BY_ATOMIC_NUMBER,
         ]
         dst_config.update({k: src_config[k] for k in chem_keys})
+        if compat.keep_checkpoint_layout(dst_config, src_config):
+            warnings.warn(compat.ISOTROPIC_DIELECTRIC)
 
         if dst_config[KEY.USE_MODAL_WISE_SHIFT] and (
             KEY.SHIFT not in dst_config or not isinstance(dst_config[KEY.SHIFT], str)
