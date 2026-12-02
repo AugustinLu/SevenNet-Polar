@@ -2,11 +2,13 @@
 
 enable(model) switches supported modules to subclasses that run fused Metal kernels
 (sevenn/mps/kernels.py). Convolutions run the kernels in eval and train mode, with
-derivatives to any order, so force training works. Linear, self-connection and gate
-layers run kernels in eval mode, and in train mode a few PyTorch operations built
-from the same tables, which autograd differentiates to any order; a layout they
-do not cover keeps the e3nn code. Nothing is registered in the state dict;
-disable(model) undoes it, and enable() again starts from scratch. runtime.py calls
+derivatives to any order, so force training works. Their radial networks run their
+SiLU activations as one kernel per derivative order (sevenn/mps/radial.py), in eval
+and train mode. Linear, self-connection and gate layers run kernels in eval mode,
+and in train mode a few PyTorch operations built from the same tables, which
+autograd differentiates to any order; a layout they do not cover keeps the e3nn
+code. Nothing is registered in the state dict; disable(model) undoes it, and
+enable() again starts from scratch. runtime.py calls
 both when a model moves to or from the Apple GPU.
 
 In eval mode the kernels treat the weights of linear and self-connection layers as
@@ -25,7 +27,7 @@ from typing import Dict, List, Set
 
 import numpy as np
 import torch
-from e3nn.nn import Gate
+from e3nn.nn import FullyConnectedNet, Gate
 from e3nn.o3 import FullyConnectedTensorProduct, Linear, TensorProduct
 
 from sevenn.nn.convolution import IrrepsConvolution
@@ -42,8 +44,9 @@ from .kernels import (
     GateApply,
     GateTables,
 )
+from .radial import FusedRadial
 
-ALL_PARTS = frozenset({'conv', 'linear', 'selfconn', 'gate'})
+ALL_PARTS = frozenset({'conv', 'linear', 'selfconn', 'gate', 'radial'})
 # train mode: up to this many atom types, multiply by every type's matrix and select
 SELFCONN_ALL_TYPES = 8
 # above this many nonzeros PyTorch's dense mm beats the sparse kernel (measured on
@@ -712,6 +715,8 @@ def enable(model, parts='all') -> Dict[str, int]:
         selfconn_e3nn=0,
         gate_fused=0,
         gate_e3nn=0,
+        radial_fused=0,
+        radial_e3nn=0,
     )
     onehots = {
         m.key_additional_output
@@ -765,6 +770,13 @@ def enable(model, parts='all') -> Dict[str, int]:
                 # _fuse restores the class it changed; anything else is untouched
                 warnings.warn(f'self-connection keeps the e3nn code on the GPU: {e}')
                 report['selfconn_e3nn'] += 1
+        elif 'radial' in want and type(m) is FullyConnectedNet:
+            try:
+                _fuse(m, FusedRadial)
+                report['radial_fused'] += 1
+            except NotImplementedError as e:
+                warnings.warn(f'radial network keeps the e3nn code on the GPU: {e}')
+                report['radial_e3nn'] += 1
         elif 'gate' in want and type(m) is Gate:
             try:
                 m._tables = _gate_tables(m, device)
@@ -811,4 +823,7 @@ def disable(model) -> None:
         elif isinstance(m, FusedGate):
             m.__class__ = Gate
             _drop(m, '_tables', '_train')
+        elif isinstance(m, FusedRadial):
+            m.__class__ = FullyConnectedNet
+            _drop(m, '_consts')
     model.__dict__.pop('_mps_plan', None)
