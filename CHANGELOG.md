@@ -1,6 +1,54 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [SevenNet-Polar 0.3.4] - Unreleased
+Faster Apple GPU kernels, and larger systems on the Apple GPU as an option. Results agree with
+e3nn to float32 rounding; the CUDA, FlashTP and NVIDIA LAMMPS paths are not modified. Timings
+and memory figures will be added once measured on this release.
+
+### Added
+- **Faster convolution kernels on the Apple GPU.** Three techniques described for LunaTP (Y. Zhou
+  et al., arXiv:2610.18393), implemented for Metal in the generated source of
+  `sevenn/mps/kernels.py` from the paper and from reading the published code for its method; no
+  LunaTP code is included (see `THIRD_PARTY_NOTICES.md`):
+  - path groups: a thread runs a group of paths with a bounded number of outputs per channel,
+    where a convolution has many (`kernel_layout`);
+  - the fused second order of force training: the backward of the first backward is one
+    contraction kernel per output instead of several launches and PyTorch sums; `create_graph`
+    still gives derivatives to any order through the first-order kernels;
+  - the gradient of the edge filters is summed over channels inside a SIMD group (`simd_sum`),
+    with a per-channel fallback where a probe finds another SIMD layout.
+- **Radial networks on the Apple GPU.** The SiLU activations of the convolutions' radial
+  networks run as one Metal kernel per derivative order (`sevenn/mps/radial.py`), in eval and
+  train mode; only their inputs are kept for the backward pass. `sevenn.mps.report(model)` counts
+  them (`radial_fused`, `radial_e3nn`).
+- **Radial matrix products with a Metal 4 matrix kernel.** Products with more than 32,768 rows
+  (edges), where PyTorch's MPS matmul slows down, run a Metal 4 matrix kernel
+  (`mpp::tensor_ops::matmul2d`, compiled at run time); the weight gradient is computed only when
+  the backward pass uses it. A timing at first use keeps PyTorch's matmul on GPUs where the
+  kernel is not faster, and it is skipped where Metal 4 is missing; `SEVENN_MPS_MATMUL=torch`
+  turns it off (`mpp` forces it).
+- **Edge lists ordered on the Apple GPU.** The destination and source orders of the edges, which
+  every new graph needs (in MD, every step), are built on the GPU instead of on the CPU with
+  NumPy; same orders, so results are unchanged.
+- **Node layers for large inputs.** In eval mode, from 256 atoms on, a fused linear layer
+  multiplies by its dense matrix, reading only the inputs it uses; the gate backward runs in
+  parallel over its inputs. In train mode, node layers whose dense matrix would exceed 2 M
+  entries (the large self-connections of SevenNet-PM-M) keep e3nn's block products.
+- **Chunked radial weights for larger systems (opt-in, `SEVENN_MPS_RADIAL_CHUNK`).** The
+  convolutions keep only the radial basis instead of the per-edge weights and run the radial
+  network per chunk of edges, again in the backward pass (`sevenn/mps/chunked.py`). `on`: chunks
+  of 32,769 edges; a number: chunks of that many edges; `auto`: convolutions keep the usual path
+  while the radial tensors they keep fit in a per-call budget, `SEVENN_MPS_RADIAL_KEEP` (default
+  0.1) times `torch.mps.recommended_max_memory()` (times `PYTORCH_MPS_HIGH_WATERMARK_RATIO` when
+  set below 1), and the others are chunked in chunks sized to `SEVENN_MPS_RADIAL_CHUNK_BUDGET`
+  (default 0.05 of the same memory). The budgets cover the radial tensors only and do not bound
+  peak memory. Eval mode, first derivatives; off by default.
+
+### Fixed
+- **Errors inside the logger on ranks other than 0** were suppressed (`Logger.__exit__` returned
+  a true value); they now propagate.
+
 ## [SevenNet-Polar 0.3.3] - 2026-11-27
 The Apple GPU code reorganized as upstream SevenNet asked for it (one subpackage, one entry point,
 no flags), a bug fix in the higher derivatives of the Apple GPU convolution, and clearer
