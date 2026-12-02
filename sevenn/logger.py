@@ -57,7 +57,7 @@ class Logger(metaclass=Singleton):
 
     def __exit__(self, exc_type, exc_value, traceback):
         if self.rank != 0:
-            return self
+            return False  # a true value would suppress the exception
         try:
             if self.logfile is not None:
                 self.logfile.close()
