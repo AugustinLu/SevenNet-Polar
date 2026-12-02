@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
-## [SevenNet-Polar 0.3.4] - 2026-12-01
+## [SevenNet-Polar 0.3.4] - 2026-12-02
 A performance release: faster Apple GPU kernels, larger systems on the Apple GPU as an option, and
 faster force and virial sums in the multi-GPU LAMMPS pair style. Results agree with e3nn to
 float32 rounding; the CUDA and FlashTP model code is not modified.
