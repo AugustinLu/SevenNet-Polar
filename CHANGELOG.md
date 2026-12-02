@@ -49,6 +49,11 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
   features for the dielectric head. Checkpoints written before keep their layout (model key
   `_dielectric_l2`, false when a checkpoint lacks it), so they load as before and still predict an
   isotropic tensor: retrain them to get the anisotropic part.
+- **Second-derivative errors** of the eval-mode linear and gate kernels, the chunked radial weights
+  and the radial-table kernels now point to train mode (`model.train()`, with the exact radial
+  networks for a tabulated model), the only mode in which the force head keeps a graph to
+  differentiate. They suggested `SEVENN_DISABLE_MPS=1`, unsetting the chunk variable or
+  `radial_table=False` alone, which give no second derivatives in eval mode.
 
 ## [SevenNet-Polar 0.3.4] - Unreleased
 Faster Apple GPU kernels, and larger systems on the Apple GPU as an option. Results agree with

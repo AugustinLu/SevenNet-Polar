@@ -757,9 +757,10 @@ def _first_order_only():
     if torch.is_grad_enabled():  # create_graph=True
         raise RuntimeError(
             'fused Metal kernels of linear and gate layers have first derivatives '
-            'only in eval mode. For second derivatives use train mode, whose '
-            'PyTorch path for those layers has derivatives to any order, or '
-            'SEVENN_DISABLE_MPS=1.'
+            'only in eval mode. Second derivatives need train mode '
+            '(model.train()), whose PyTorch path for those layers has derivatives '
+            'to any order; in eval mode the force head keeps no graph to '
+            'differentiate, on any device.'
         )
 
 
@@ -1301,9 +1302,9 @@ class TableUvu(torch.autograd.Function):
         if torch.is_grad_enabled():
             raise RuntimeError(
                 'radial-table convolution kernels have first derivatives only '
-                '(create_graph): use the exact radial networks, '
-                'SevenNetCalculator(..., radial_table=False) or '
-                'SEVENN_MPS_RADIAL_TABLE=off'
+                '(create_graph). Second derivatives need the exact radial networks '
+                '(SevenNetCalculator(..., radial_table=False) or '
+                'SEVENN_MPS_RADIAL_TABLE=off) and train mode (model.train())'
             )
         x, y, tab, kk, tt = ctx.saved_tensors
         K, p = ctx.K, ctx.p
