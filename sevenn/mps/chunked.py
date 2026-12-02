@@ -199,8 +199,9 @@ class _ChunkedUvu(torch.autograd.Function):
     def backward(ctx, obar):
         if torch.is_grad_enabled():
             raise RuntimeError(
-                f'chunked radial weights ({ENV}) give first derivatives only: '
-                'unset it for create_graph'
+                f'chunked radial weights ({ENV}) give first derivatives only '
+                '(create_graph). Second derivatives need train mode '
+                '(model.train()), which does not chunk'
             )
         x, y, h, W = ctx.saved_tensors
         K, n = ctx.K, ctx.needs_input_grad
@@ -275,8 +276,9 @@ class _ChunkedUvuNet(torch.autograd.Function):
     def backward(ctx, obar):
         if torch.is_grad_enabled():
             raise RuntimeError(
-                f'chunked radial weights ({ENV}) give first derivatives only: '
-                'unset it for create_graph'
+                f'chunked radial weights ({ENV}) give first derivatives only '
+                '(create_graph). Second derivatives need train mode '
+                '(model.train()), which does not chunk'
             )
         x, y, basis, *Ws = ctx.saved_tensors
         K, cs, n = ctx.K, ctx.cs, ctx.needs_input_grad

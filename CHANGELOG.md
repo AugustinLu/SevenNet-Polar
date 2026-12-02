@@ -54,6 +54,10 @@ and memory figures will be added once measured on this release.
   features for the dielectric head. Checkpoints written before keep their layout (model key
   `_dielectric_l2`, false when a checkpoint lacks it), so they load as before and still predict an
   isotropic tensor: retrain them to get the anisotropic part.
+- **Second-derivative errors** of the eval-mode linear and gate kernels and of the chunked radial
+  weights now point to train mode (`model.train()`), the only mode in which the force head keeps a
+  graph to differentiate. They suggested `SEVENN_DISABLE_MPS=1` or unsetting the chunk variable,
+  which give no second derivatives in eval mode.
 
 ## [SevenNet-Polar 0.3.3] - 2026-11-27
 The Apple GPU code reorganized as upstream SevenNet asked for it (one subpackage, one entry point,
