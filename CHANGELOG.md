@@ -50,11 +50,12 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
 ## [SevenNet-Polar 0.3.4] - 2026-12-02
 A performance release: faster Apple GPU kernels, larger systems on the Apple GPU as an option, and
 faster force and virial sums in the multi-GPU LAMMPS pair style. Results agree with e3nn to
-float32 rounding; the CUDA and FlashTP model code is not modified.
+float32 rounding; the CUDA and FlashTP tensor-product code is not modified.
 
 On an M5 Pro (PyTorch 2.14.1, ZrO2, 24 GB limit on process memory), against 0.3.3:
 - ASE step (energy, forces, stress), the user guide's table (five models): 1.2-2.1x faster at 96
-  atoms and 1.6-2.5x at 768 (the most for SevenNet-PM-M), 1.7-2.1x at 1,500.
+  atoms and 1.6-2.5x at 768 (the most for SevenNet-PM-M), 1.7-2.1x at 1,500 (the three models
+  that fit there in both versions).
 - Training, from a version benchmark of 27-28 Nov (SevenNet-PM-S and 7net-0): a step on 4 x 96
   atoms 1.5x faster with about 20% less memory kept for the backward pass; the largest
   single-structure batch grows from 1,500 to 2,592 atoms (SevenNet-PM-S) and from 2,592 to 4,116
@@ -76,9 +77,10 @@ On an M5 Pro (PyTorch 2.14.1, ZrO2, 24 GB limit on process memory), against 0.3.
   - the gradient of the edge filters is summed over channels inside a SIMD group (`simd_sum`),
     with a per-channel fallback where a probe finds another SIMD layout.
 - **Radial networks on the Apple GPU.** The SiLU activations of the convolutions' radial
-  networks run as one Metal kernel per derivative order (`sevenn/mps/radial.py`), in eval and
-  train mode; only their inputs are kept for the backward pass. `sevenn.mps.report(model)` counts
-  them (`radial_fused`, `radial_e3nn`).
+  networks run as one Metal kernel per derivative order up to the second, the orders that force
+  training uses (`sevenn/mps/radial.py`), in eval and train mode; higher orders (derivatives of
+  forces taken with `create_graph=True`) use PyTorch operations. Only their inputs are kept for
+  the backward pass. `sevenn.mps.report(model)` counts them (`radial_fused`, `radial_e3nn`).
 - **Radial matrix products with a Metal 4 matrix kernel.** Products with more than 32,768 rows
   (edges), where PyTorch's MPS matmul slows down, run a Metal 4 matrix kernel
   (`mpp::tensor_ops::matmul2d`, compiled at run time); the weight gradient is computed only when
@@ -91,47 +93,53 @@ On an M5 Pro (PyTorch 2.14.1, ZrO2, 24 GB limit on process memory), against 0.3.
 - **Node layers for large inputs.** In eval mode, from 256 atoms on, a fused linear layer
   multiplies by its dense matrix, reading only the inputs it uses; the gate backward runs in
   parallel over its inputs. In train mode, node layers whose dense matrix would exceed 2 M
-  entries (the large self-connections of SevenNet-PM-M) keep e3nn's block products.
+  entries (the large self-connections of SevenNet-PM-M) keep e3nn's block products; a
+  self-connection over more than eight atom types keeps the fused per-type products.
 - **Chunked radial weights for larger systems (opt-in, `SEVENN_MPS_RADIAL_CHUNK`).** The
-  convolutions keep only the radial basis instead of the per-edge weights and run the radial
-  network per chunk of edges, again in the backward pass (`sevenn/mps/chunked.py`). `on`: chunks
-  of 32,769 edges; a number: chunks of that many edges; `auto`: convolutions keep the usual path
-  while the radial tensors they keep fit in a per-call budget, `SEVENN_MPS_RADIAL_KEEP` (default
-  0.1) times `torch.mps.recommended_max_memory()` (times `PYTORCH_MPS_HIGH_WATERMARK_RATIO` when
-  set below 1), and the others are chunked in chunks sized to `SEVENN_MPS_RADIAL_CHUNK_BUDGET`
-  (default 0.05 of the same memory). The budgets cover the radial tensors only and do not bound
-  peak memory. Eval mode, first derivatives; off by default. The same scheme for NVIDIA GPUs,
-  training included: LeChunk (https://github.com/AugustinLu/lechunk,
-  doi:10.5281/zenodo.24716175).
+  convolutions keep only the radial basis instead of the per-edge weights and run the radial network
+  per chunk of edges, again in the backward pass (`sevenn/mps/chunked.py`). `on`: chunks of 32,769
+  edges; a number: chunks of that many edges; `auto`: convolutions keep the usual path while the
+  radial tensors they keep fit in a per-call budget, `SEVENN_MPS_RADIAL_KEEP` (default 0.1) times
+  `torch.mps.recommended_max_memory()` (times `PYTORCH_MPS_HIGH_WATERMARK_RATIO` when set between 0
+  and 1), and the others are chunked in chunks sized to `SEVENN_MPS_RADIAL_CHUNK_BUDGET` (default
+  0.05 of the same memory). The budgets cover the radial tensors only and do not bound peak memory.
+  Eval mode, first derivatives; off by default. The same scheme for NVIDIA GPUs, training included:
+  LeChunk (https://github.com/AugustinLu/lechunk, doi:10.5281/zenodo.24716175).
 
 ### Changed
-- **`pair_style e3gnn/parallel` sums forces and the virial where the model runs.** It copied
-  dE/dr of every edge to the CPU and summed it there with single-threaded PyTorch CPU operators
-  (`repeat_interleave`, `scatter_reduce_`, `cat`). Forces now use `scatter_add_` with an expanded
-  index and the virial is one FP64 product rᵀ·dE/dr, both on the model's device; only the per-atom
-  forces and six virial numbers are copied back. Time per MD step against 0.3.3 (a SevenNet-Polar
-  model with FlashTP, ZrO2, NPT, field along z; 20 steps, two alternating runs each):
+- **`pair_style e3gnn/parallel` sums forces and the virial where the model runs.** It copied dE/dr
+  of every edge to the CPU and summed it there with PyTorch CPU operators (`repeat_interleave`,
+  `scatter_reduce_`, `cat`; one thread in these runs). Forces now use `scatter_add_` with an
+  expanded index and the virial is one FP64 product, -rᵀ·dE/dr, both on the model's device; only the
+  per-atom forces and the 3x3 virial are copied back. Time per MD step against 0.3.3 (a
+  SevenNet-Polar model with FlashTP, ZrO2, NPT, field along z; 20 steps, two alternating runs each):
   - GH200 (Miyabi-G), 49,152 atoms per GPU: 0.807 to 0.671 s on 1 GPU (-17%), 0.866 to 0.710 s
     on 8 GPUs (-18%); 2,592 atoms per GPU: -13% (1 GPU), -7% (8 GPUs);
   - A100 80 GB PCIe, 1 GPU: -15%, -22% and -13% at 2,592, 12,000 and 49,152 atoms;
   - RTX 4090: -11% to -14% from 2,592 to 15,972 atoms.
 
-  Peak GPU memory is unchanged. With the model on the CPU, the two sums alone (3.93 M edges,
-  PyTorch 2.5.1) take 2.4-3.2x less time than before at one thread on Xeon CPUs and 1.9x less on
-  Grace; with all 72 cores of Grace the gain is small (1.1x). Forces agree with 0.3.3 to FP32
-  rounding (at most 1.2e-5 eV/Å); the virial is now summed in double instead of FP32, which moves
-  the pressure by at most 3.2e-4 relative (0.23 bar in any component).
+  Peak GPU memory is the same within 1 MiB. With the model on the CPU, a synthetic benchmark of the
+  two sums alone (3.93 M edges, PyTorch 2.5.1) gives 2.4-3.2x less time than before at one thread on
+  Xeon CPUs and 1.9x less on Grace; with all cores, 1.6-2.6x on the Xeons (16 to 32 cores) and 1.1x
+  on Grace (72 cores). Forces agree with 0.3.3 to FP32 rounding (at most 1.2e-5 eV/Å); the virial is
+  now summed in double instead of FP32, which moves the pressure by at most 3.2e-4 relative (0.23
+  bar in any component).
 
 ### Fixed
 - **Errors inside the logger on ranks other than 0** were suppressed (`Logger.__exit__` returned
   a true value); they now propagate.
 - **Continued training, fine-tuning and appended modalities keep the checkpoint's layout.**
-  `sevenn train` with `continue` (and `sevenn cp --append_modal_yaml`) built the new model from the
-  input file's keys, so a dielectric-only checkpoint written before `_dielectric_l2` existed could
-  not load its weights (a size mismatch). The layout keys (`_dielectric_l2`, `_normalize_sph`) now
-  follow the checkpoint; a dielectric head added to a checkpoint that had none keeps its
-  scalar-only last layer, and the log says that the head then predicts an isotropic tensor. A model
-  built from a config without `_dielectric_l2` now records the key, so its checkpoint reloads.
+  `sevenn train` with `continue` (in the default mode, `train_v2`) and
+  `sevenn cp --append_modal_yaml` built the new model from the input file's keys, so a dielectric-only checkpoint written before
+  `_dielectric_l2` existed could not load its weights (a size mismatch), and a checkpoint trained
+  with `_normalize_sph: False` was continued with the input's value (default `True`) without an
+  error, so the continued model used another normalization of its spherical harmonics. Both keys now
+  follow the checkpoint; a dielectric head added to a checkpoint that had none keeps its scalar-only
+  last layer, and the log says that the head then predicts an isotropic tensor. Born charge and
+  dielectric heads that need another last layer than the checkpoint's (dropping the head of an
+  anisotropic dielectric model, or adding or dropping Born charges) now stop with an error that says
+  so, instead of a size mismatch; appending a modality keeps the checkpoint's heads. A model built
+  from a config without `_dielectric_l2` now records the key, so its checkpoint reloads.
 - The dielectric-head fix and the corrected second-derivative error of the linear and gate kernels
   are listed under 0.3.3 (fixed after its release); the chunked radial weights' error, new here,
   likewise points to train mode.
@@ -197,7 +205,7 @@ documentation of field MD and of the Apple GPU limits. The optimizations planned
   the linear and self-connection layers, weights written through `param.data`, the 32-bit index
   limit (about 493,000 edges for SevenNet-PM-M), and the scope of the 0.3.2 padding (only the edge
   count is padded; memory was measured flat on fixed-size data sets). The training table and the
-  example commands use the public SevenNet-PM-S and PM-M checkpoints.
+  example commands use the public SevenNet-PM-S and SevenNet-PM-M checkpoints.
 - **Examples and tutorials follow the device switch:** the example scripts take `--kernels fused` or
   `--kernels e3nn` (was `--mps-opt fused|off`), and the tutorials' helper `T.calculator(model,
   device, kernels)`. The docs page, the examples and the tutorials give the same PyTorch versions

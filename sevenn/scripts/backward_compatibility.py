@@ -45,24 +45,50 @@ def patch_old_config(config):
     return config
 
 
+_LAST_LAYER = {
+    'bec': 'the Born-charge layout (is_train_bec: True)',
+    'l2': 'the dielectric layout (is_train_dielectric: True, is_train_bec: False)',
+    'scalar': 'scalars only (no Born-charge or anisotropic dielectric head)',
+}
+
+
+def _last_layer(config, l2: bool):
+    """Layout of the last interaction layer that `build_E3_equivariant_model`
+    gives `config` when its dielectric head may keep l=2 features (`l2`), or None
+    when `irreps_manual` sets it."""
+    if config.get(KEY.IRREPS_MANUAL, False):
+        return None
+    if config.get(KEY.IS_TRAIN_BEC, False):
+        return 'bec'
+    if config.get(KEY.IS_TRAIN_DIELECTRIC, False) and l2:
+        return 'l2'
+    return 'scalar'
+
+
 def keep_checkpoint_layout(config, config_cp) -> bool:
     """Copy the keys that decide a model's layout from a checkpoint's config into
     `config`, before a model built from `config` receives the checkpoint's weights
     (continued training, fine-tuning, appending a modality). A checkpoint trained
     without a dielectric head has a scalar-only last layer (unless it trained Born
     charges), whatever its `_dielectric_l2` says, so a dielectric head added to it
-    keeps that layout. Returns True when the dielectric head of `config` will then
-    predict an isotropic tensor."""
+    keeps that layout. Raises ValueError when the Born-charge and dielectric heads
+    asked for in `config` need another last layer than the checkpoint's. Returns
+    True when the dielectric head of `config` will predict an isotropic tensor.
+    With `irreps_manual` (in either config) the last layer is not checked."""
     config[KEY._NORMALIZE_SPH] = config_cp.get(KEY._NORMALIZE_SPH, True)
     l2 = bool(config_cp.get(KEY._DIELECTRIC_L2, False)) and bool(
         config_cp.get(KEY.IS_TRAIN_DIELECTRIC, False)
     )
     config[KEY._DIELECTRIC_L2] = l2
-    return (
-        bool(config.get(KEY.IS_TRAIN_DIELECTRIC, False))
-        and not config.get(KEY.IS_TRAIN_BEC, False)
-        and not l2
-    )
+    layout_cp, layout = _last_layer(config_cp, l2), _last_layer(config, l2)
+    if None not in (layout_cp, layout) and layout_cp != layout:
+        raise ValueError(
+            f'The checkpoint has a last layer with {_LAST_LAYER[layout_cp]}, but '
+            + f'this input needs {_LAST_LAYER[layout]}, so the weights cannot '
+            + 'load. Set is_train_bec and is_train_dielectric as in the '
+            + 'checkpoint, or train from scratch.'
+        )
+    return layout == 'scalar' and bool(config.get(KEY.IS_TRAIN_DIELECTRIC, False))
 
 
 ISOTROPIC_DIELECTRIC = (

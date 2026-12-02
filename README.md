@@ -2,13 +2,13 @@
 
 SevenNet-Polar is based on the original [SevenNet](https://github.com/sevennet-dev/sevennet) package, a graph neural network (GNN)-based interatomic potential package.
 
-This package extends SevenNet by adding support for Born Effective Charge (BEC) fitting. Additionally, it features an [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator and a LAMMPS interface that support multi-GPU execution.
+This package extends SevenNet by adding support for Born Effective Charge (BEC) fitting. Additionally, it features an [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator and a LAMMPS interface; the LAMMPS interface supports multi-GPU execution.
 
 For general information on the base SevenNet package, please refer to the [SevenNet documentation](https://sevennet.readthedocs.io/en/latest/).
 
 ## Features
  - Born Effective Charge (BEC) fitting
- - [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator (python) with multi-GPU support
+ - [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator (python), on one device (CPU, CUDA or Apple GPU)
  - GPU-parallelized molecular dynamics with LAMMPS, featuring multi-GPU support
  - Pretrained GNN interatomic potential and fine-tuning interface
  - CUDA-accelerated D3 (van der Waals) dispersion
@@ -141,7 +141,7 @@ data:
 
 The LAMMPS interface supports applying an external electric field directly through the `pair_coeff` command by adding the `efield` keyword followed by the field vector components (in V/Å). Each atom receives the force F_b = Σ_a Z\*_ab E_a, where the first index of the Born effective charge tensor is the field direction (Z\*_ab = ∂P_a/∂r_b).
 
-> **Note (2026-09):** earlier versions of the pair styles applied the transpose of Z\* (F = Z\* E). For non-symmetric Z\* this gives wrong force components transverse to the field (about 10% of the field force for ZrO2 at 0.05 V/Å). Runs made with those versions, NVT included, should be re-examined wherever transverse forces matter.
+> **Note (2026-09):** earlier versions of the pair styles used the rows of Z\* where the force uses its columns (F_b = Σ_a Z\*_ba E_a, the transposed product). For non-symmetric Z\* this gives wrong force components transverse to the field (about 10% of the field force for ZrO2 at 0.05 V/Å). Runs made with those versions, NVT included, should be re-examined wherever transverse forces matter.
 
 **Serial Calculation:**
 

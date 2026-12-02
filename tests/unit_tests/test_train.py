@@ -445,11 +445,12 @@ def test_continue_keeps_an_old_dielectric_layout(tmp_path):
 
 
 def test_continue_keeps_a_new_dielectric_layout(tmp_path):
+    """The checkpoint's _dielectric_l2 wins over the input's."""
     from sevenn.model_build import build_E3_equivariant_model
 
     path = str(tmp_path / 'new.pth')
     _write_checkpoint(_dielectric_only_config(), path)
-    cfg = _dielectric_only_config(_continue_from(path))
+    cfg = _dielectric_only_config({**_continue_from(path), '_dielectric_l2': False})
     with Logger().switch_file(str(tmp_path / 'log.sevenn')):
         state_dicts, _ = processing_continue_v2(cfg)
     assert cfg['_dielectric_l2'] is True
@@ -476,13 +477,102 @@ def test_finetune_adds_a_dielectric_head_to_a_scalar_last_layer(tmp_path):
     assert not unexpected
 
 
-def test_builder_records_the_dielectric_layout():
+def test_continue_follows_the_checkpoint_sph_normalization(tmp_path):
+    path = str(tmp_path / 'sph.pth')
+    base = {'shift': 0.0, 'scale': 1.0, 'conv_denominator': 5.0}
+    _write_checkpoint(get_config({**base, '_normalize_sph': False}), path)
+    cfg = get_config({**base, **_continue_from(path), '_normalize_sph': True})
+    with Logger().switch_file(str(tmp_path / 'log.sevenn')):
+        processing_continue_v2(cfg)
+    assert cfg['_normalize_sph'] is False
+
+
+_DIELECTRIC = {'is_train_dielectric': True, 'dielectric_loss_weight': 1.0}
+_BEC = {'is_train_bec': True, 'bec_loss_weight': 1.0}
+
+
+@pytest.mark.parametrize(
+    'checkpoint_heads,new_heads',
+    [
+        (_DIELECTRIC, {'is_train_dielectric': False}),
+        (_DIELECTRIC, _BEC),
+        ({}, _BEC),
+        (_BEC, {'is_train_bec': False}),
+    ],
+)
+def test_continue_refuses_another_last_layer(tmp_path, checkpoint_heads, new_heads):
+    """Heads that need another last layer than the checkpoint's give a clear
+    error, not a size mismatch when the weights load."""
+    path = str(tmp_path / 'cp.pth')
+    base = {'shift': 0.0, 'scale': 1.0, 'conv_denominator': 5.0}
+    _write_checkpoint(get_config({**base, **checkpoint_heads}), path)
+    cfg = get_config(
+        {**base, **checkpoint_heads, **new_heads, **_continue_from(path)}
+    )
+    with Logger().switch_file(str(tmp_path / 'log.sevenn')):
+        with pytest.raises(ValueError, match='last layer'):
+            processing_continue_v2(cfg)
+
+
+def _append_modal_config(overwrite=None):
+    return _dielectric_only_config(
+        {
+            'use_modality': True,
+            'use_modal_node_embedding': False,
+            'use_modal_self_inter_intro': True,
+            'use_modal_self_inter_outro': True,
+            'use_modal_output_block': True,
+            'use_modal_wise_shift': True,
+            'use_modal_wise_scale': False,
+            'shift': 'elemwise_reference_energies',
+            'scale': 'per_atom_energy_std',
+            'load_trainset_path': [
+                {'data_modality': 'new', 'file_list': [{'file': hfo2_path}]}
+            ],
+            **(overwrite or {}),
+        }
+    )
+
+
+def test_append_modal_keeps_a_new_dielectric_layout(tmp_path):
     from sevenn.model_build import build_E3_equivariant_model
+    from sevenn.util import load_checkpoint
+
+    path = str(tmp_path / 'new.pth')
+    _write_checkpoint(_dielectric_only_config(), path)
+    dst = _append_modal_config({'_dielectric_l2': False})
+    state_dict = load_checkpoint(path).append_modal(dst, working_dir=str(tmp_path))
+    assert dst['_dielectric_l2'] is True
+    build_E3_equivariant_model(dst).load_state_dict(state_dict, strict=True)
+
+
+@pytest.mark.parametrize(
+    'heads', [{'is_train_dielectric': False}, _BEC]
+)
+def test_append_modal_refuses_other_heads(tmp_path, heads):
+    from sevenn.util import load_checkpoint
+
+    path = str(tmp_path / 'new.pth')
+    _write_checkpoint(_dielectric_only_config(), path)
+    with pytest.raises(ValueError, match='to append a modality'):
+        load_checkpoint(path).append_modal(
+            _append_modal_config(heads), working_dir=str(tmp_path)
+        )
+
+
+def test_builder_records_the_dielectric_layout(tmp_path):
+    from sevenn.model_build import build_E3_equivariant_model
+    from sevenn.util import load_checkpoint
 
     cfg = _dielectric_only_config()
     cfg.pop('_dielectric_l2', None)
     build_E3_equivariant_model(cfg)
     assert cfg['_dielectric_l2'] is True
+    path = str(tmp_path / 'built.pth')
+    _write_checkpoint(cfg, path)
+    checkpoint = load_checkpoint(path)
+    assert checkpoint.config['_dielectric_l2'] is True
+    checkpoint.build_model()  # loads the weights with strict=True
 
 
 def _write_empty_checkpoint():

@@ -53,7 +53,7 @@ Training: in `model.train()` the convolutions keep running the fused kernels. Th
 each derivative of the backward pass is one of the same three kernels with an input swapped; written as autograd functions that
 call each other, they give derivatives to any order and keep only their inputs, as FlashTP does on NVIDIA. In force training the
 backward of the backward runs as fused kernels, one per output (since 0.3.4). Linear and self-connection layers rebuild their
-matrix from the live weights at each call and run one matrix product (above 2 M matrix entries they keep e3nn's block products),
+matrix from the live weights at each call and run one matrix product (above 2 M matrix entries they keep e3nn's block products, except a self-connection over more than eight atom types),
 and the gate is a few elementwise operations, so autograd differentiates them to any order too. Their tables are built at the first call in
 train mode (16 s and 4 GB in all for 7net-omni at 96 atoms, measured with 0.3). `Trainer` on `device='mps'` switches this on;
 `SEVENN_DISABLE_MPS=1` keeps e3nn.
