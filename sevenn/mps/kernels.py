@@ -5,21 +5,31 @@ convolution:
 
 is evaluated in one compute kernel, gathering included, so no per-edge message tensor
 exists. The forward pass reads x, y, w and writes a node tensor; the backward pass
-also writes the per-edge gradients of y and w, and a temporary of y per channel. That
-is the point on this hardware, where the work is limited by memory traffic and not by
-arithmetic. MSL source is generated per convolution with the coefficients inline.
+also writes the per-edge gradients of y and w. That is the point on this hardware,
+where the work is limited by memory traffic and by registers, not by arithmetic. MSL
+source is generated per convolution with the coefficients inline.
+
 Derivatives are hand written. The product is linear in each of x, y, w and the
-incoming gradient, so every derivative of the backward pass is one of the same three
-kernels with an argument swapped; each is an autograd function whose backward calls
-the others, so derivatives exist to any order (force training needs the second) and
-each keeps only its inputs. The linear and gate kernels further down have first
-derivatives only.
+incoming gradient, so every derivative of the backward pass is a sum of the same
+three kernels with arguments swapped. In force training the backward of the first
+backward runs as three fused kernels, one per output, each summing its branches and
+reading the shared inputs once; under create_graph the same derivatives come from the
+composition of the first-order kernels, each an autograd function whose backward
+calls the others, so derivatives exist to any order. Each keeps only its inputs. The
+linear and gate kernels further down have first derivatives only.
+
+Three techniques here follow LunaTP (Y. Zhou et al., arXiv:2610.18393): path groups,
+so that a thread keeps only the accumulators of a few paths (kernel_layout); the
+fused second order (generate_msl with tangents); and the sum of the y gradient over
+channels inside a SIMD group. They were written independently for Metal; no code of
+LunaEquivariance (BSD-3-Clause) is included. The rest of the design is independent of
+it. See THIRD_PARTY_NOTICES.md.
 
 The coefficients g are read off the e3nn module itself by probing it (see probe_cg),
 so every normalisation of e3nn is reproduced. Threads own their output row (node,
-channel) or edge; nothing is written by two threads, so a kernel gives the same bits
-for the same inputs and edge order, and needs no atomics. The rest of the model runs
-PyTorch operations, which need not be bitwise reproducible on the GPU.
+channel, path group) or edge; nothing is written by two threads, so a kernel gives
+the same bits for the same inputs and edge order, and needs no atomics. The rest of
+the model runs PyTorch operations, which need not be bitwise reproducible on the GPU.
 
 """
 
@@ -109,19 +119,119 @@ def probe_cg(tp: o3.TensorProduct) -> List[Dict]:
     return out
 
 
-def generate_msl(tp: o3.TensorProduct, tol: float = 1e-7) -> str:
-    """MSL source of uvu_fwd, uvu_adj_x, uvu_adj_yw and uvu_sum_y for this tensor
-    product.
+# ---- uvu convolution: kernel layout -----------------------------------------------
+#
+# Path groups (the path-group parallelism of LunaTP, arXiv:2610.18393): a thread runs
+# one group of paths, so it keeps only that group's accumulators live. The kernels
+# with every path in one thread slow down once a convolution has more than about 64
+# output values per channel (SevenNet-PM-S about 100, SevenNet-PM-M up to 312),
+# presumably from register pressure (not measured directly); groups of at most
+# GROUP_BETA output slots per channel made those kernels 2-8x faster, while 7net-0
+# (51) runs as fast with one group. The per-edge y/w kernel writes one temporary row
+# per group, so it is grouped only from GROUP_LIVE_YW on.
 
-    In the kernels x<k>, y<j>, o<k> are values at e3nn indices (channel u = 0 offset)
-    of the input, the filter and the output (or its cotangent); accumulators reuse
-    the name of the slot they fill, except b<j> for the gradient of y<j>. Threads run
-    over channels up to the largest multiplicity; slots and paths of an irrep with
-    fewer channels are guarded by if (u < mul).
+GROUP_LIVE = 64
+GROUP_LIVE_YW = 128
+GROUP_BETA = 32
+SIMD_THREADS = 256  # threads per threadgroup of the kernels that use simd_sum
 
-    """
+_simd_width: List[int] = []
+
+
+def _gpu_simd_width() -> int:
+    """SIMD width of this GPU (32 on every Apple GPU so far); the y/w kernels sum
+    over channels with simd_sum only when it is 32."""
+    if not _simd_width:
+        if not torch.backends.mps.is_available():
+            return 0  # source only (no kernels run): the per-channel layout
+        lib = _lib(
+            '#include <metal_stdlib>\nusing namespace metal;\n'
+            'kernel void w(device float* o, uint i [[thread_position_in_grid]]) '
+            '{ o[i] = 0.0f; }'
+        )
+        _simd_width.append(int(lib.w.thread_execution_width))
+    return _simd_width[0]
+
+
+def yw_group_size(mul: int) -> tuple:
+    """Threadgroup of the y/w kernels with simd_sum: a multiple of 32 channels of one
+    edge in x (at most SIMD_THREADS, so any channel count that is a multiple of 32
+    stays within the 1,024 threads a threadgroup may have), edges in y."""
+    w = min(mul, SIMD_THREADS)
+    return (w, max(1, SIMD_THREADS // w), 1)
+
+
+_SIMD_PROBE = """#include <metal_stdlib>
+using namespace metal;
+kernel void probe(device float* lane_o, device float* sum_u, device float* sum_key,
+    constant int& mul, constant int& E, uint3 pos [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int u = pos.x, e = pos.y, g = pos.z;
+  const int i = (g * E + e) * mul + u;
+  lane_o[i] = float(lane);
+  sum_u[i] = simd_sum(float(u));
+  sum_key[i] = simd_sum(float(e * 7 + g * 1000));
+}
+"""
+_simd_ok: Dict[int, bool] = {}
+
+
+def _simd_layout_ok(mul: int) -> bool:
+    """The y/w kernels sum the y gradient over a SIMD group with simd_sum, assuming a
+    SIMD group is 32 consecutive channels of one (edge, group) with the threadgroups
+    of yw_group_size. Metal guarantees the width, not this mapping, so it is checked
+    once per channel count on this GPU (a few hundred threads); where it does not
+    hold, the
+    per-channel layout is used instead."""
+    if mul not in _simd_ok:
+        ok = False
+        try:
+            lib = _lib(_SIMD_PROBE)
+            dev = torch.device('mps')
+            for E, G in ((1, 1), (23, 3)):
+                n = mul * E * G
+                lane_o, su, sk = (
+                    torch.full((n,), -1.0, dtype=torch.float32, device=dev)
+                    for _ in range(3)
+                )
+                lib.probe(
+                    lane_o,
+                    su,
+                    sk,
+                    mul,
+                    E,
+                    threads=(mul, E, G),
+                    group_size=yw_group_size(mul),
+                )
+                lane_o, su, sk = (t.cpu().view(G, E, mul) for t in (lane_o, su, sk))
+                u = torch.arange(mul, dtype=torch.float32).expand(G, E, mul)
+                e = torch.arange(E, dtype=torch.float32)[None, :, None]
+                g = torch.arange(G, dtype=torch.float32)[:, None, None]
+                ok = (
+                    torch.equal(lane_o, u % 32)
+                    and torch.equal(su, u // 32 * 32 * 32 + 496)
+                    and torch.equal(sk, (32 * (e * 7 + g * 1000)).expand(G, E, mul))
+                )
+                if not ok:
+                    break
+        except Exception:
+            ok = False
+        if not ok:
+            import warnings
+
+            warnings.warn(
+                'SIMD groups on this GPU are not 32 consecutive channels of one '
+                'edge: '
+                'the y/w kernels use the per-channel layout (slower, same results)'
+            )
+        _simd_ok[mul] = ok
+    return _simd_ok[mul]
+
+
+def _spec(tp: o3.TensorProduct, tol: float = 1e-7) -> Dict:
+    """Paths with their nonzero terms (x slot, y slot, out slot, coefficient literal)
+    and the slot tables of the generator."""
     ir1, iro = tp.irreps_in1, tp.irreps_out
-    nx, ny, nw, nout = ir1.dim, tp.irreps_in2.dim, tp.weight_numel, iro.dim
     mul = max(m.mul for m in ir1)
     if max(m.mul for m in iro) > mul:
         raise NotImplementedError(
@@ -150,148 +260,441 @@ def generate_msl(tp: o3.TensorProduct, tol: float = 1e-7) -> str:
         for m, s in zip(iro, iro.slices())
         for a in range(m.ir.dim)
     }
-    used_x = sorted({t[0] for P in paths for t in P['terms']})
-    used_y = sorted({t[1] for P in paths for t in P['terms']})
-    used_o = sorted({t[2] for P in paths for t in P['terms']})
+    return dict(
+        nx=ir1.dim,
+        ny=tp.irreps_in2.dim,
+        nw=tp.weight_numel,
+        nout=iro.dim,
+        mul=mul,
+        paths=paths,
+        all_x=all_x,
+        all_o=all_o,
+        live=len({t[2] for P in paths for t in P['terms']}),
+    )
 
-    def guarded(items, m_of):
-        """Lines of code grouped by multiplicity, with a guard where a multiplicity
-        is below the largest."""
+
+def path_groups(spec: Dict, beta: int) -> List[List[int]]:
+    """Paths packed into groups of at most beta output slots per channel, first by
+    input irrep (so a group reads few x slots), then first-fit decreasing."""
+    by_x: Dict = {}
+    for i, P in enumerate(spec['paths']):
+        by_x.setdefault((P['xs'], P['mul']), []).append(i)
+    groups = []
+    for key in sorted(by_x):
+        bins: List = []
+        for i in sorted(by_x[key], key=lambda i: -spec['paths'][i]['do']):
+            d = spec['paths'][i]['do']
+            for b in bins:
+                if b[0] + d <= beta:
+                    b[0] += d
+                    b[1].append(i)
+                    break
+            else:
+                bins.append([d, [i]])
+        groups += [b[1] for b in bins]
+    return groups
+
+
+def x_groups(spec: Dict) -> List[List[int]]:
+    """Paths grouped by the input irrep they read, so that each group of the x
+    adjoint owns the x slots of its irrep."""
+    by_x: Dict = {}
+    for i, P in enumerate(spec['paths']):
+        by_x.setdefault(P['xs'], []).append(i)
+    return [by_x[k] for k in sorted(by_x)]
+
+
+def merge_shared_outputs(spec: Dict, groups: List[List[int]]) -> List[List[int]]:
+    """Forward groups own their output slots: a slot is stored by one group only.
+    Groups whose paths write a common output slot (two instructions with the same
+    output irrep, which SevenNet's convolution builder never makes but an e3nn
+    product may) are merged, so that no partial sum is lost."""
+    parent = list(range(len(groups)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    seen: Dict[int, int] = {}
+    for gi, G in enumerate(groups):
+        for i in G:
+            P = spec['paths'][i]
+            for slot in range(P['os'], P['os'] + P['do']):
+                if slot in seen:
+                    parent[root(gi)] = root(seen[slot])
+                else:
+                    seen[slot] = gi
+    merged: Dict[int, List[int]] = {}
+    for gi, G in enumerate(groups):
+        merged.setdefault(root(gi), []).extend(G)
+    return [sorted(G) for _, G in sorted(merged.items())]
+
+
+def kernel_layout(spec: Dict, grouped: Optional[bool] = None) -> Dict:
+    """Groups of the forward (gf), x adjoint (gx) and y/w kernels (gy). grouped None
+    applies the rule above; True or False forces it (tests)."""
+    one = [list(range(len(spec['paths'])))]
+    group_f = spec['live'] > GROUP_LIVE if grouped is None else grouped
+    group_y = spec['live'] > GROUP_LIVE_YW if grouped is None else grouped
+    simd = spec['mul'] % 32 == 0 and _gpu_simd_width() == 32
+    return dict(
+        gf=merge_shared_outputs(spec, path_groups(spec, GROUP_BETA))
+        if group_f
+        else one,
+        gx=x_groups(spec) if group_f else one,
+        gy=path_groups(spec, GROUP_BETA) if group_y else one,
+        simd=simd and _simd_layout_ok(spec['mul']),
+    )
+
+
+# ---- uvu convolution: MSL generator -----------------------------------------------
+
+
+def generate_msl(
+    tp: o3.TensorProduct,
+    tol: float = 1e-7,
+    tangents: Optional[tuple] = None,
+    grouped: Optional[bool] = None,
+    spec: Optional[Dict] = None,
+    layout: Optional[Dict] = None,
+) -> str:
+    """MSL source of one convolution's kernels, coefficients inline.
+
+    tangents None: uvu_fwd (F), uvu_adj_x (X), uvu_adj_yw (YW) and uvu_sum_y.
+    tangents (hx, hy, hw): the backward of the first backward B(o, x, y, w) = (X, YW)
+    for the tangents xd, yd, wd of its outputs, each present if flagged, as
+    uvu_fwd_t, uvu_adj_x_t, uvu_adj_yw_t (and uvu_sum_y):
+      o-bar = F(xd, y, w) + F(x, yd, w) + F(x, y, wd)
+      x-bar = X(o, yd, w) + X(o, y, wd)
+      y-bar = YWy(o, xd, w) + YWy(o, x, wd), w-bar = YWw(o, xd, y) + YWw(o, x, yd)
+    Branches with a common output are summed inside one kernel that reads the shared
+    inputs once per edge (the multi-level reuse of LunaTP, arXiv:2610.18393).
+
+    Grid (channel u, node or edge, group g). In the kernels x<k>, y<j>, o<k> are
+    values at e3nn indices (channel 0 offset) of the input, the filter and the output
+    or its cotangent, dx<k> and dy<j> those of the tangents; b<j> is the gradient of
+    y<j>.
+    Slots and paths of an irrep with fewer channels than the largest are guarded by
+    if (u < mul). Every group owns its outputs; the gradient of y is summed over
+    channels and groups: by simd_sum over 32 channels where possible (a warp-shuffle
+    reduction in LunaTP), then over the rows of a temporary (uvu_sum_y), one row per
+    edge if there is only one.
+
+    """
+    S = spec if spec is not None else _spec(tp, tol)
+    L = layout if layout is not None else kernel_layout(S, grouped)
+    nx, ny, nw, nout, mul = S['nx'], S['ny'], S['nw'], S['nout'], S['mul']
+    paths, all_x, all_o = S['paths'], S['all_x'], S['all_o']
+    gf, gx, gy, simd = L['gf'], L['gx'], L['gy'], L['simd']
+    tm = tangents is not None
+    hx, hy, hw = tangents if tm else (False, False, False)
+    sfx = '_t' if tm else ''
+    nl = '\n        '
+
+    def guarded(items: Dict, m_of) -> str:
+        """Lines grouped by multiplicity, guarded where it is below the largest."""
         lines = []
         for m in sorted({m_of(i) for i in items}, reverse=True):
-            body = (
-                ' '.join(c for i, c in items.items() if m_of(i) == m)
-                if isinstance(items, dict)
-                else ''
-            )
+            body = ' '.join(c for i, c in items.items() if m_of(i) == m)
             lines.append(body if m == mul else f'if (u < {m}) {{ {body} }}')
-        return '\n    '.join(lines)
+        return ' '.join(lines)
 
-    # Values of a channel that does not exist are 0, so the terms need no guards of
-    # their own.
     def loads(name, ptr, slots, table):
-        return guarded(
-            {k: f'{name}{k} = {ptr}[{k} + u * {table[k][0]}];' for k in slots},
-            lambda k: table[k][1],
-        )
-
-    decl_x = ' '.join(f'float x{k} = 0.0f;' for k in used_x)
-    decl_o = ' '.join(f'float o{k} = 0.0f;' for k in used_o)
-    load_y = ' '.join(f'const float y{j} = ye[{j}];' for j in used_y)
-    load_x = loads('x', 'xs', used_x, all_x)
-    load_o = loads('o', 'ob', used_o, all_o)
-    init_b = ' '.join(f'float b{j} = 0.0f;' for j in used_y)
-    store_x = guarded(
-        {
-            k: f'p[{k} + u * {d}] = {f"x{k}" if k in used_x else "0.0f"};'
-            for k, (d, _) in all_x.items()
-        },
-        lambda k: all_x[k][1],
-    )
-    store_o = guarded(
-        {
-            k: f'p[{k} + u * {d}] = {f"o{k}" if k in used_o else "0.0f"};'
-            for k, (d, _) in all_o.items()
-        },
-        lambda k: all_o[k][1],
-    )
-    store_b = ' '.join(
-        f'yb[{j}] = {f"b{j}" if j in used_y else "0.0f"};' for j in range(ny)
-    )
-
-    fwd, adjx, adjyw, padw = [], [], [], []
-    for P in paths:
-        T = P['terms']
-        guard = '' if P['mul'] == mul else f'if (u < {P["mul"]}) '
-        padw.append(f'{guard}wb[{P["w"]} + u] = 0.0f;')
-        fwd.append(f'{guard}{{ const float wv = we[{P["w"]} + u];')
-        for o in sorted({t[2] for t in T}):
-            s = ' + '.join(f'{g} * x{a} * y{j}' for a, j, m, g in T if m == o)
-            fwd.append(f'o{o} += wv * ({s});')
-        fwd.append('}')
-        adjx.append(f'{guard}{{ const float wv = we[{P["w"]} + u];')
-        for k in sorted({t[0] for t in T}):
-            s = ' + '.join(f'{g} * y{j} * o{m}' for a, j, m, g in T if a == k)
-            adjx.append(f'x{k} += wv * ({s});')
-        adjx.append('}')
-        adjyw.append(
-            f'{guard}{{ const float wv = we[{P["w"]} + u]; float acc = 0.0f;'
-        )
-        for jj in sorted({t[1] for t in T}):
-            s = ' + '.join(f'{g} * x{a} * o{m}' for a, j, m, g in T if j == jj)
-            adjyw.append(
-                f'{{ const float v = {s}; b{jj} += wv * v; acc += v * y{jj}; }}'
+        # values of a channel that does not exist stay 0, so terms need no guards
+        decl = ' '.join(f'float {name}{k} = 0.0f;' for k in slots)
+        return (
+            decl
+            + ' '
+            + guarded(
+                {k: f'{name}{k} = {ptr}[{k} + u * {table[k][0]}];' for k in slots},
+                lambda k: table[k][1],
             )
-        adjyw.append(f'wb[{P["w"]} + u] = acc; }}')
-    nl = '\n    '
-    return f"""#include <metal_stdlib>
+        )
+
+    def used(G, idx):
+        return sorted({t[idx] for i in G for t in paths[i]['terms']})
+
+    def guard(P):
+        return '' if P['mul'] == mul else f'if (u < {P["mul"]}) '
+
+    def wload(P):
+        return f'const float wv = we[{P["w"]} + u];' + (
+            f' const float wdv = wde[{P["w"]} + u];' if hw else ''
+        )
+
+    def ptrs(xsrc, osrc):
+        lines = []
+        if xsrc:
+            lines.append(f'device const float* xs = x + {xsrc} * {nx};')
+            if hx:
+                lines.append(f'device const float* xds = xd + {xsrc} * {nx};')
+        if osrc:
+            lines.append(f'device const float* ob = obar + {osrc} * {nout};')
+        lines.append(f'device const float* ye = y + e * {ny};')
+        if hy:
+            lines.append(f'device const float* yde = yd + e * {ny};')
+        lines.append(f'device const float* we = w + e * {nw};')
+        if hw:
+            lines.append(f'device const float* wde = wd + e * {nw};')
+        return nl.join(lines)
+
+    def yload(uy):
+        return ' '.join(f'const float y{j} = ye[{j}];' for j in uy) + (
+            ' ' + ' '.join(f'const float dy{j} = yde[{j}];' for j in uy)
+            if hy
+            else ''
+        )
+
+    def xload(ux):
+        return loads('x', 'xs', ux, all_x) + (
+            ' ' + loads('dx', 'xds', ux, all_x) if hx else ''
+        )
+
+    def sum_terms(T, f):
+        return ' + '.join(f(a, j, m, g) for a, j, m, g in T)
+
+    def owners(groups, size_of):
+        return {s: gi for gi, G in enumerate(groups) for i in G for s in size_of(i)}
+
+    def switch(cases):
+        return '\n'.join(
+            f'    case {gi}: {{\n{c}\n      break;\n    }}' for gi, c in cases
+        )
+
+    xd_arg = 'device const float* xd, ' if hx else ''
+    yd_arg = 'device const float* yd, ' if hy else ''
+    wd_arg = 'device const float* wd, ' if hw else ''
+
+    # ---- forward: F, or F(xd, y, w) + F(x, yd, w) + F(x, y, wd)
+    owner = owners(gf, lambda i: [paths[i]['os'] + a for a in range(paths[i]['do'])])
+    cases = []
+    for gi, G in enumerate(gf):
+        ux, uy, uo = used(G, 0), used(G, 1), used(G, 2)
+        body = []
+        for i in G:
+            P = paths[i]
+            body.append(f'{guard(P)}{{ {wload(P)}')
+            for o in sorted({t[2] for t in P['terms']}):
+                T = [t for t in P['terms'] if t[2] == o]
+                xy = sum_terms(T, lambda a, j, m, g: f'{g} * x{a} * y{j}')
+                if not tm:
+                    body.append(f'o{o} += wv * ({xy});')
+                    continue
+                inner = (
+                    [sum_terms(T, lambda a, j, m, g: f'{g} * dx{a} * y{j}')]
+                    if hx
+                    else []
+                ) + (
+                    [sum_terms(T, lambda a, j, m, g: f'{g} * x{a} * dy{j}')]
+                    if hy
+                    else []
+                )
+                parts = ([f'wv * ({" + ".join(inner)})'] if inner else []) + (
+                    [f'wdv * ({xy})'] if hw else []
+                )
+                body.append(f'o{o} += {" + ".join(parts)};')
+            body.append('}')
+        own = [k for k in all_o if owner.get(k, 0) == gi]
+        store = guarded(
+            {
+                k: f'p[{k} + u * {all_o[k][0]}] = {f"o{k}" if k in uo else "0.0f"};'
+                for k in own
+            },
+            lambda k: all_o[k][1],
+        )
+        cases.append(
+            (
+                gi,
+                f"""      {' '.join(f'float o{k} = 0.0f;' for k in uo)}
+      for (int k = offs[n]; k < offs[n + 1]; ++k) {{
+        const int e = perm[k];
+        {ptrs('src[e]', None)}
+        {yload(uy)}
+        {xload(ux)}
+        {nl.join(body)}
+      }}
+      {store}""",
+            )
+        )
+    src = f"""#include <metal_stdlib>
 using namespace metal;
-kernel void uvu_fwd(device float* out, device const float* x, device const float* y, device const float* w,
-    device const int* src, device const int* perm, device const int* offs, uint2 pos [[thread_position_in_grid]]) {{
-  const int u = pos.x, n = pos.y;
-  {decl_o}
-  for (int k = offs[n]; k < offs[n + 1]; ++k) {{
-    const int e = perm[k];
-    device const float* xs = x + src[e] * {nx};
-    device const float* ye = y + e * {ny};
-    device const float* we = w + e * {nw};
-    {load_y}
-    {decl_x}
-    {load_x}
-    {nl.join(fwd)}
-  }}
+kernel void uvu_fwd{sfx}(device float* out, device const float* x, {xd_arg}device const float* y, {yd_arg}
+    device const float* w, {wd_arg}device const int* src, device const int* perm, device const int* offs,
+    uint3 pos [[thread_position_in_grid]]) {{
+  const int u = pos.x, n = pos.y, g = pos.z;
   device float* p = out + n * {nout};
-  {store_o}
-}}
-kernel void uvu_adj_x(device float* xbar, device const float* obar, device const float* y, device const float* w,
-    device const int* dst, device const int* perm, device const int* offs, uint2 pos [[thread_position_in_grid]]) {{
-  const int u = pos.x, n = pos.y;
-  {decl_x}
-  for (int k = offs[n]; k < offs[n + 1]; ++k) {{
-    const int e = perm[k];
-    device const float* ob = obar + dst[e] * {nout};
-    device const float* ye = y + e * {ny};
-    device const float* we = w + e * {nw};
-    {load_y}
-    {decl_o}
-    {load_o}
-    {nl.join(adjx)}
+  switch (g) {{
+{switch(cases)}
   }}
-  device float* p = xbar + n * {nx};
-  {store_x}
 }}
-kernel void uvu_adj_yw(device float* ytmp, device float* wbar, device const float* obar, device const float* x,
-    device const float* y, device const float* w, device const int* src, device const int* dst,
-    constant int& nreal, uint2 pos [[thread_position_in_grid]]) {{
-  const int u = pos.x, e = pos.y;
+"""  # noqa: E501
+    # ---- x adjoint: X, or X(o, yd, w) + X(o, y, wd)
+    if not tm or hy or hw:
+        owner = owners(
+            gx, lambda i: [paths[i]['xs'] + a for a in range(paths[i]['d1'])]
+        )
+        cases = []
+        for gi, G in enumerate(gx):
+            ux, uy, uo = used(G, 0), used(G, 1), used(G, 2)
+            body = []
+            for i in G:
+                P = paths[i]
+                body.append(f'{guard(P)}{{ {wload(P)}')
+                for k in sorted({t[0] for t in P['terms']}):
+                    T = [t for t in P['terms'] if t[0] == k]
+                    yo = sum_terms(T, lambda a, j, m, g: f'{g} * y{j} * o{m}')
+                    if not tm:
+                        body.append(f'x{k} += wv * ({yo});')
+                        continue
+                    parts = (
+                        [
+                            (
+                                'wv * ('
+                                + sum_terms(
+                                    T, lambda a, j, m, g: f'{g} * dy{j} * o{m}'
+                                )
+                                + ')'
+                            )
+                        ]
+                        if hy
+                        else []
+                    ) + ([f'wdv * ({yo})'] if hw else [])
+                    body.append(f'x{k} += {" + ".join(parts)};')
+                body.append('}')
+            own = [k for k in all_x if owner.get(k, 0) == gi]
+            store = guarded(
+                {
+                    k: f'p[{k} + u * {all_x[k][0]}] = '
+                    + (f'x{k};' if k in ux else '0.0f;')
+                    for k in own
+                },
+                lambda k: all_x[k][1],
+            )
+            cases.append(
+                (
+                    gi,
+                    f"""      {' '.join(f'float x{k} = 0.0f;' for k in ux)}
+      for (int k = offs[n]; k < offs[n + 1]; ++k) {{
+        const int e = perm[k];
+        {ptrs(None, 'dst[e]')}
+        {yload(uy)}
+        {loads('o', 'ob', uo, all_o)}
+        {nl.join(body)}
+      }}
+      {store}""",
+                )
+            )
+        src += f"""kernel void uvu_adj_x{sfx}(device float* xbar, device const float* obar, device const float* y, {yd_arg}
+    device const float* w, {wd_arg}device const int* dst, device const int* perm, device const int* offs,
+    uint3 pos [[thread_position_in_grid]]) {{
+  const int u = pos.x, n = pos.y, g = pos.z;
+  device float* p = xbar + n * {nx};
+  switch (g) {{
+{switch(cases)}
+  }}
+}}
+"""  # noqa: E501
+    # ---- y/w per edge and group: YW, or the y and w parts of the fused second order
+    parts_u = mul // 32 if simd else mul
+    rows = len(gy) * parts_u
+    row = f'(e * {len(gy)} + g) * {parts_u} + ' + ('u / 32' if simd else 'u')
+    cases, pads = [], []
+    for gi, G in enumerate(gy):
+        ux, uy, uo = used(G, 0), used(G, 1), used(G, 2)
+        body = []
+        for i in G:
+            P = paths[i]
+            body.append(f'{guard(P)}{{ {wload(P)} float acc = 0.0f;')
+            for jj in sorted({t[1] for t in P['terms']}):
+                T = [t for t in P['terms'] if t[1] == jj]
+                v = sum_terms(T, lambda a, j, m, g: f'{g} * x{a} * o{m}')
+                if not tm:
+                    body.append(
+                        f'{{ const float v = {v}; b{jj} += wv * v; '
+                        f'acc += v * y{jj}; }}'
+                    )
+                    continue
+                line = f'{{ const float v = {v};'
+                if hx:
+                    line += (
+                        ' const float vd = '
+                        + sum_terms(T, lambda a, j, m, g: f'{g} * dx{a} * o{m}')
+                        + ';'
+                    )
+                bt = (['wv * vd'] if hx else []) + (['wdv * v'] if hw else [])
+                at = ([f'vd * y{jj}'] if hx else []) + (
+                    [f'v * dy{jj}'] if hy else []
+                )
+                if bt:
+                    line += f' b{jj} += {" + ".join(bt)};'
+                if at:
+                    line += f' acc += {" + ".join(at)};'
+                body.append(line + ' }')
+            body.append(f'wb[{P["w"]} + u] = acc; }}')
+        bv = [f'b{j}' if j in uy else '0.0f' for j in range(ny)]
+        if simd:
+            store = ' '.join(
+                f'const float s{j} = simd_sum({bv[j]});' for j in range(ny)
+            ) + (
+                ' if (lane == 0) { '
+                + ' '.join(f'yb[{j}] = s{j};' for j in range(ny))
+                + ' }'
+            )
+        else:
+            store = ' '.join(f'yb[{j}] = {bv[j]};' for j in range(ny))
+        cases.append(
+            (
+                gi,
+                f"""      {' '.join(f'float b{j} = 0.0f;' for j in uy)}
+      {yload(uy)}
+      {xload(ux)}
+      {loads('o', 'ob', uo, all_o)}
+      {nl.join(body)}
+      {store}""",
+            )
+        )
+        pads.append(
+            (
+                gi,
+                '      '
+                + ' '.join(
+                    f'{guard(paths[i])}wb[{paths[i]["w"]} + u] = 0.0f;' for i in G
+                ),
+            )
+        )
+    lane = ', uint lane [[thread_index_in_simdgroup]]' if simd else ''
+    zero = (
+        'if (lane == 0) ' if simd else ''
+    ) + f'for (int j = 0; j < {ny}; ++j) yb[j] = 0.0f;'
+    src += f"""kernel void uvu_adj_yw{sfx}(device float* ytmp, device float* wbar, device const float* obar,
+    device const float* x, {xd_arg}device const float* y, {yd_arg}device const float* w, {wd_arg}
+    device const int* src, device const int* dst, constant int& nreal, uint3 pos [[thread_position_in_grid]]{lane}) {{
+  const int u = pos.x, e = pos.y, g = pos.z;
   device float* wb = wbar + e * {nw};
-  device float* yb = ytmp + (e * {mul} + u) * {ny};
+  device float* yb = ytmp + ({row}) * {ny};
   if (e >= nreal) {{   // pad edge
-    {nl.join(padw)}
-    for (int j = 0; j < {ny}; ++j) yb[j] = 0.0f;
+    switch (g) {{
+{switch(pads)}
+    }}
+    {zero}
     return;
   }}
-  device const float* xs = x + src[e] * {nx};
-  device const float* ob = obar + dst[e] * {nout};
-  device const float* ye = y + e * {ny};
-  device const float* we = w + e * {nw};
-  {load_y}
-  {init_b}
-  {decl_x}
-  {decl_o}
-  {load_x}
-  {load_o}
-  {nl.join(adjyw)}
-  {store_b}
+  {ptrs('src[e]', 'dst[e]').replace(nl, chr(10) + '  ')}
+  switch (g) {{
+{switch(cases)}
+  }}
 }}
 kernel void uvu_sum_y(device float* ybar, device const float* ytmp, uint2 pos [[thread_position_in_grid]]) {{
   const int j = pos.x, e = pos.y;
   float acc = 0.0f;
-  device const float* t = ytmp + e * {mul} * {ny} + j;
-  for (int u = 0; u < {mul}; ++u) acc += t[u * {ny}];
+  device const float* t = ytmp + e * {rows} * {ny} + j;
+  for (int r = 0; r < {rows}; ++r) acc += t[r * {ny}];
   ybar[e * {ny} + j] = acc;
 }}
 """  # noqa: E501
+    return src
 
 
 def _first_order_only():
@@ -306,19 +709,37 @@ def _first_order_only():
 
 
 class FusedTP:
-    """Kernels of one tensor product. Holds only source and sizes (no Metal objects),
-    so it survives deepcopy."""
+    """Kernels of one tensor product. Holds only sources, sizes and the layout (no
+    Metal objects), so it survives deepcopy. grouped None applies the grouping rule;
+    True or False forces it (tests)."""
 
-    def __init__(self, tp: o3.TensorProduct):
-        self.src = generate_msl(tp)
-        _lib(self.src)
-        self.mul = max(m.mul for m in tp.irreps_in1)
-        self.nx, self.ny, self.nw = (
-            tp.irreps_in1.dim,
-            tp.irreps_in2.dim,
-            tp.weight_numel,
+    def __init__(self, tp: o3.TensorProduct, grouped: Optional[bool] = None):
+        spec = _spec(tp)
+        L = kernel_layout(spec, grouped)
+        self.mul, self.nx, self.ny, self.nw, self.nout = (
+            spec['mul'],
+            spec['nx'],
+            spec['ny'],
+            spec['nw'],
+            spec['nout'],
         )
-        self.nout = tp.irreps_out.dim
+        self.live = spec['live']
+        self.ngf, self.ngx, self.ngy = len(L['gf']), len(L['gx']), len(L['gy'])
+        self.simd = L['simd']
+        # rows of the y temporary per edge
+        self.yrows = self.ngy * (self.mul // 32 if self.simd else self.mul)
+        self.src = generate_msl(tp, spec=spec, layout=L)
+        _lib(self.src)
+        # fused second-order kernels per set of tangents, compiled on first use
+        self.src_t = {
+            (hx, hy, hw): generate_msl(
+                tp, tangents=(hx, hy, hw), spec=spec, layout=L
+            )
+            for hx in (False, True)
+            for hy in (False, True)
+            for hw in (False, True)
+            if hx or hy or hw
+        }
 
 
 class EdgePlan:
@@ -348,40 +769,60 @@ class EdgePlan:
         return self
 
     def _build(self, edge_idx, num_nodes):
-        idx = edge_idx.detach().cpu().numpy()
-        if idx.size and (idx.min() < 0 or idx.max() >= num_nodes):
-            raise ValueError(f'edge index out of range for {num_nodes} atoms')
-        dst, src = idx[0].astype(np.int32), idx[1].astype(np.int32)
-        device = edge_idx.device
-        num_real = idx.shape[1]
-        expected, self.expect_padded = self.expect_padded, None
+        # Built where the edges are (the GPU in use): a stable sort orders the edges
+        # by destination and by source, and a binary search gives the offsets. Only
+        # three numbers for the checks below go to the CPU, so the edge list is not
+        # copied there and sorted at every new graph (in MD: every step).
+        idx = edge_idx.detach()
+        device = idx.device
+        num_edges = int(idx.shape[1])
+        expected = self.expect_padded
         # a stale announcement, e.g. after a failed call, must not cut edges off
-        # another graph
-        if (
-            expected is not None
-            and expected[1] == idx.shape[1]
-            and not idx[:, expected[0] :].any()
-        ):
-            num_real = expected[0]
+        # another graph: the tail must be the announced pad edges (all zero)
+        pad = expected is not None and expected[1] == num_edges
+        tail = 0
+        if num_edges:
+            parts = [idx.min(), idx.max()]
+            if pad:
+                parts.append(idx[:, expected[0] :].any().to(idx.dtype))
+            checks = torch.stack(parts).cpu().tolist()
+            if checks[0] < 0 or checks[1] >= num_nodes:
+                raise ValueError(f'edge index out of range for {num_nodes} atoms')
+            tail = checks[2] if pad else 0
+        self.expect_padded = None
+        num_real = expected[0] if pad and not tail else num_edges
+        bounds = torch.arange(num_nodes + 1, device=device, dtype=idx.dtype)
 
         def csr(key):
-            key = key[:num_real]
-            perm = np.argsort(key, kind='stable').astype(np.int32)
-            offs = np.bincount(key + 1, minlength=num_nodes + 1).astype(np.int32)
-            return torch.from_numpy(perm).to(device), torch.from_numpy(
-                np.cumsum(offs, dtype=np.int32)
-            ).to(device)
+            ordered, perm = torch.sort(key[:num_real], stable=True)
+            offs = torch.searchsorted(ordered, bounds)  # edges with key < node
+            return perm.to(torch.int32), offs.to(torch.int32)
 
-        self.src = torch.from_numpy(src).to(device)
-        self.dst = torch.from_numpy(dst).to(device)
-        self.dperm, self.doffs = csr(dst)
-        self.sperm, self.soffs = csr(src)
+        self.src = idx[1].to(torch.int32)
+        self.dst = idx[0].to(torch.int32)
+        self.dperm, self.doffs = csr(idx[0])
+        self.sperm, self.soffs = csr(idx[1])
         self.num_edges, self.num_real, self.num_nodes = (
-            int(idx.shape[1]),
+            num_edges,
             int(num_real),
             int(num_nodes),
         )
         self.edge_idx, self.version = edge_idx, edge_idx._version
+
+
+# ---- uvu convolution: launches ----------------------------------------------------
+
+
+def _yw(lib, name: str, ybar, args, K: FusedTP, p: Dict) -> None:
+    """Per-edge y/w kernel `name` (args after its ytmp argument), then the sum of the
+    rows of ytmp into ybar, unless there is one row per edge."""
+    E, ny = p['num_edges'], ybar.shape[1]
+    ytmp = ybar if K.yrows == 1 else ybar.new_empty((E * K.yrows, ny))
+    # a SIMD group is 32 channels of one edge (checked by _simd_layout_ok)
+    kw = dict(group_size=yw_group_size(K.mul)) if K.simd else {}
+    getattr(lib, name)(ytmp, *args, threads=(K.mul, E, K.ngy), **kw)
+    if K.yrows > 1:
+        lib.uvu_sum_y(ybar, ytmp, threads=(ny, E))
 
 
 def _uvu_fwd(x, y, w, K: FusedTP, p: Dict):
@@ -395,7 +836,7 @@ def _uvu_fwd(x, y, w, K: FusedTP, p: Dict):
             p['src'],
             p['dperm'],
             p['doffs'],
-            threads=(K.mul, p['num_nodes']),
+            threads=(K.mul, p['num_nodes'], K.ngf),
         )
     return out
 
@@ -411,7 +852,7 @@ def _uvu_adj_x(obar, y, w, K: FusedTP, p: Dict):
             p['dst'],
             p['sperm'],
             p['soffs'],
-            threads=(K.mul, p['num_nodes']),
+            threads=(K.mul, p['num_nodes'], K.ngx),
         )
     return xbar
 
@@ -419,22 +860,104 @@ def _uvu_adj_x(obar, y, w, K: FusedTP, p: Dict):
 def _uvu_adj_yw(obar, x, y, w, K: FusedTP, p: Dict):
     ybar, wbar = y.new_empty(y.shape), w.new_empty(w.shape)
     if p['num_edges'] > 0:
-        ytmp = y.new_empty((y.shape[0] * K.mul, y.shape[1]))
-        lib = _lib(K.src)
-        lib.uvu_adj_yw(
-            ytmp,
-            wbar,
-            obar.contiguous(),
-            x.contiguous(),
-            y.contiguous(),
-            w.contiguous(),
-            p['src'],
-            p['dst'],
-            p['num_real'],
-            threads=(K.mul, p['num_edges']),
+        _yw(
+            _lib(K.src),
+            'uvu_adj_yw',
+            ybar,
+            (
+                wbar,
+                obar.contiguous(),
+                x.contiguous(),
+                y.contiguous(),
+                w.contiguous(),
+                p['src'],
+                p['dst'],
+                p['num_real'],
+            ),
+            K,
+            p,
         )
-        lib.uvu_sum_y(ybar, ytmp, threads=(y.shape[1], p['num_edges']))
     return ybar, wbar
+
+
+def _uvu_second(obar, x, y, w, xd, yd, wd, K: FusedTP, p: Dict, need):
+    """Backward of B(o, x, y, w) = (X(o, y, w), YW(o, x, y, w)) for the tangents xd,
+    yd, wd of its outputs (None if absent): the gradients to (o, x, y, w), each None
+    where not needed or zero. Three fused kernels (generate_msl with tangents)."""
+    hx, hy, hw = xd is not None, yd is not None, wd is not None
+    _check_inputs(
+        'uvu kernel, second order',
+        *[(t, s.shape) for t, s in ((xd, x), (yd, y), (wd, w)) if t is not None],
+    )
+    lib = _lib(K.src_t[(hx, hy, hw)])
+    obar, x, y, w = obar.contiguous(), x.contiguous(), y.contiguous(), w.contiguous()
+    tang = [t.contiguous() if t is not None else None for t in (xd, yd, wd)]
+    t_x = [tang[0]] if hx else []
+    t_y = [tang[1]] if hy else []
+    t_w = [tang[2]] if hw else []
+    N, E = p['num_nodes'], p['num_edges']
+    g_o = g_x = g_y = g_w = None
+    if need[0]:
+        g_o = x.new_empty((N, K.nout))
+        if N > 0:
+            lib.uvu_fwd_t(
+                g_o,
+                x,
+                *t_x,
+                y,
+                *t_y,
+                w,
+                *t_w,
+                p['src'],
+                p['dperm'],
+                p['doffs'],
+                threads=(K.mul, N, K.ngf),
+            )
+    if need[1] and (hy or hw):
+        g_x = x.new_empty((N, K.nx))
+        if N > 0:
+            lib.uvu_adj_x_t(
+                g_x,
+                obar,
+                y,
+                *t_y,
+                w,
+                *t_w,
+                p['dst'],
+                p['sperm'],
+                p['soffs'],
+                threads=(K.mul, N, K.ngx),
+            )
+    want_y, want_w = need[2] and (hx or hw), need[3] and (hx or hy)
+    if want_y or want_w:
+        g_y, g_w = y.new_empty(y.shape), w.new_empty(w.shape)
+        if E > 0:
+            _yw(
+                lib,
+                'uvu_adj_yw_t',
+                g_y,
+                (
+                    g_w,
+                    obar,
+                    x,
+                    *t_x,
+                    y,
+                    *t_y,
+                    w,
+                    *t_w,
+                    p['src'],
+                    p['dst'],
+                    p['num_real'],
+                ),
+                K,
+                p,
+            )
+        g_y, g_w = (g_y if want_y else None), (g_w if want_w else None)
+    return g_o, g_x, g_y, g_w
+
+
+def _acc(a, b):
+    return b if a is None else a if b is None else a + b
 
 
 class _UvuFwd(torch.autograd.Function):
@@ -451,11 +974,56 @@ class _UvuFwd(torch.autograd.Function):
     def backward(ctx, obar):
         x, y, w = ctx.saved_tensors
         K, p = ctx.K, ctx.p
-        xbar = _UvuAdjX.apply(obar, y, w, K, p) if ctx.needs_input_grad[0] else None
-        ybar = wbar = None
-        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-            ybar, wbar = _UvuAdjYW.apply(obar, x, y, w, K, p)
-        return xbar, ybar, wbar, None, None
+        n = ctx.needs_input_grad
+        if n[1] or n[2]:
+            xbar, ybar, wbar = _UvuB.apply(obar, x, y, w, K, p, n[0])
+            return xbar, ybar, wbar, None, None
+        xbar = _UvuAdjX.apply(obar, y, w, K, p) if n[0] else None
+        return xbar, None, None, None, None
+
+
+class _UvuB(torch.autograd.Function):
+    """The first backward as one node, B(o, x, y, w) -> (xbar, ybar, wbar) with
+    xbar = X(o, y, w) and (ybar, wbar) = YW(o, x, y, w), so that its backward gets
+    the tangents of all three outputs at once and runs the fused kernels
+    (_uvu_second).
+    Under create_graph it is the composition of the differentiable kernels instead,
+    so derivatives exist to any order."""
+
+    @staticmethod
+    def forward(ctx, obar, x, y, w, K: FusedTP, p: Dict, need_x: bool):
+        ctx.save_for_backward(obar, x, y, w)
+        ctx.K, ctx.p = K, p
+        ctx.set_materialize_grads(False)
+        xbar = _uvu_adj_x(obar, y, w, K, p) if need_x else None
+        ybar, wbar = _uvu_adj_yw(obar, x, y, w, K, p)
+        return xbar, ybar, wbar
+
+    @staticmethod
+    def backward(ctx, xd, yd, wd):
+        obar, x, y, w = ctx.saved_tensors
+        K, p = ctx.K, ctx.p
+        need = ctx.needs_input_grad[:4]
+        if xd is None and yd is None and wd is None:
+            return (None,) * 7
+        if not torch.is_grad_enabled():
+            return (*_uvu_second(obar, x, y, w, xd, yd, wd, K, p, need),) + (
+                None,
+            ) * 3
+        g = [None] * 4
+        if xd is not None:
+            g = [
+                _acc(a, b)
+                for a, b in zip(g, _UvuAdjX.grads(obar, y, w, xd, K, p, need))
+            ]
+        if yd is not None or wd is not None:
+            g = [
+                _acc(a, b)
+                for a, b in zip(
+                    g, _UvuAdjYW.grads(obar, x, y, w, yd, wd, K, p, need)
+                )
+            ]
+        return (*g,) + (None,) * 3
 
 
 class _UvuAdjX(torch.autograd.Function):
@@ -471,12 +1039,20 @@ class _UvuAdjX(torch.autograd.Function):
     @staticmethod
     def backward(ctx, xd):
         obar, y, w = ctx.saved_tensors
-        K, p = ctx.K, ctx.p
-        g_o = _UvuFwd.apply(xd, y, w, K, p) if ctx.needs_input_grad[0] else None
-        g_y = g_w = None
-        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-            g_y, g_w = _UvuAdjYW.apply(obar, xd, y, w, K, p)
+        n = ctx.needs_input_grad
+        g_o, _, g_y, g_w = _UvuAdjX.grads(
+            obar, y, w, xd, ctx.K, ctx.p, (n[0], False, n[1], n[2])
+        )
         return g_o, g_y, g_w, None, None
+
+    @staticmethod
+    def grads(obar, y, w, xd, K, p, need):
+        """Gradients to (o, x, y, w) of <xd, X(o, y, w)>, which has no x."""
+        g_o = _UvuFwd.apply(xd, y, w, K, p) if need[0] else None
+        g_y = g_w = None
+        if need[2] or need[3]:
+            g_y, g_w = _UvuAdjYW.apply(obar, xd, y, w, K, p)
+        return g_o, None, g_y, g_w
 
 
 class _UvuAdjYW(torch.autograd.Function):
@@ -495,19 +1071,31 @@ class _UvuAdjYW(torch.autograd.Function):
     @staticmethod
     def backward(ctx, yd, wd):
         obar, x, y, w = ctx.saved_tensors
-        K, p = ctx.K, ctx.p
+        g = _UvuAdjYW.grads(
+            obar, x, y, w, yd, wd, ctx.K, ctx.p, ctx.needs_input_grad[:4]
+        )
+        return (*g, None, None)
+
+    @staticmethod
+    def grads(obar, x, y, w, yd, wd, K, p, need):
+        """Gradients to (o, x, y, w) of <yd, ybar> + <wd, wbar>; yd or wd may be
+        None."""
         g_o = g_x = g_y = g_w = None
-        if ctx.needs_input_grad[0]:
-            g_o = _UvuFwd.apply(x, yd, w, K, p) + _UvuFwd.apply(x, y, wd, K, p)
-        if ctx.needs_input_grad[1]:
-            g_x = _UvuAdjX.apply(obar, yd, w, K, p) + _UvuAdjX.apply(
-                obar, y, wd, K, p
+        if need[0]:
+            g_o = _acc(
+                _UvuFwd.apply(x, yd, w, K, p) if yd is not None else None,
+                _UvuFwd.apply(x, y, wd, K, p) if wd is not None else None,
             )
-        if ctx.needs_input_grad[2]:
+        if need[1]:
+            g_x = _acc(
+                _UvuAdjX.apply(obar, yd, w, K, p) if yd is not None else None,
+                _UvuAdjX.apply(obar, y, wd, K, p) if wd is not None else None,
+            )
+        if need[2] and wd is not None:
             g_y = _UvuAdjYW.apply(obar, x, y, wd, K, p)[0]
-        if ctx.needs_input_grad[3]:
+        if need[3] and yd is not None:
             g_w = _UvuAdjYW.apply(obar, x, yd, w, K, p)[1]
-        return g_o, g_x, g_y, g_w, None, None
+        return g_o, g_x, g_y, g_w
 
 
 class FusedUvu(_UvuFwd):
@@ -519,7 +1107,7 @@ class FusedUvu(_UvuFwd):
         # the kernels index with 32-bit integers
         _check_int32(
             'convolution kernel',
-            plan.num_edges * max(K.mul * K.ny, K.nw),
+            plan.num_edges * max(K.yrows * K.ny, K.nw),
             plan.num_nodes * max(K.nx, K.nout),
         )
         _check_inputs(
@@ -608,6 +1196,30 @@ class CsrMap:
         for (_, _, v), order in zip((self.fwd, self.adj), self.order):
             v.copy_(torch.from_numpy(np.ascontiguousarray(vals[order])))
         self.bias.copy_(torch.from_numpy(np.asarray(bias, dtype=np.float32)))
+        self.__dict__.pop('_dense', None)
+
+    def dense(self):
+        """For a map without types: the rows of its (ni, no) matrix that are not
+        zero (the inputs the layer reads) as (start, stop, rows or None, matrix): a
+        layer reading only part of its input (e.g. its scalars) multiplies only those
+        columns of x. Built once from the CSR rows; for many atoms one dense product
+        is faster than the sparse kernel."""
+        if self.__dict__.get('_dense') is None:
+            ptr, idx, val = self.fwd
+            out = torch.repeat_interleave(
+                torch.arange(self.no, device=ptr.device), (ptr[1:] - ptr[:-1]).long()
+            )
+            W = torch.zeros(
+                (self.ni, self.no), dtype=val.dtype, device=val.device
+            ).index_put_((idx.long(), out), val, accumulate=True)
+            rows = torch.unique(idx.long())
+            a, b = (int(rows[0]), int(rows[-1]) + 1) if rows.numel() else (0, 0)
+            if rows.numel() == self.ni:
+                self._dense = (0, self.ni, None, W)
+            else:
+                part = None if b - a == rows.numel() else rows
+                self._dense = (a, b, part, W.index_select(0, rows).contiguous())
+        return self._dense
 
 
 class CsrApply(torch.autograd.Function):
@@ -678,22 +1290,20 @@ kernel void gate_fwd(device float* out, device const float* x, device const int*
   out[n * d[1] + o] = v;
 }
 kernel void gate_adj(device float* xbar, device const float* obar, device const float* x, device const int* src,
-    device const int* gated, device const int* code, device const float* cst, constant int* d,
-    uint n [[thread_position_in_grid]]) {
+    device const int* gated, device const int* code, device const float* cst, device const int* iptr,
+    device const int* iout, constant int* d, uint2 pos [[thread_position_in_grid]]) {
+  // one thread per (input slot i, atom n): the outputs that read slot i are iout[iptr[i] .. iptr[i + 1]), as
+  // 2 * o (slot i is the activated input of o) or 2 * o + 1 (slot i is the gated input of o); one write, no atomics
+  const int i = pos.x, n = pos.y;
   device const float* xn = x + n * d[0];
   device const float* ob = obar + n * d[1];
-  device float* xb = xbar + n * d[0];
-  for (int i = 0; i < d[0]; ++i) xb[i] = 0.0f;
-  for (int o = 0; o < d[1]; ++o) {
-    const int s = src[o], g = gated[o], c = code[o];
-    const float dv = cst[o] * dact(c, xn[s]) * ob[o];
-    if (g >= 0) {
-      xb[s] += dv * xn[g];
-      xb[g] += cst[o] * act(c, xn[s]) * ob[o];
-    } else {
-      xb[s] += dv;
-    }
+  float acc = 0.0f;
+  for (int k = iptr[i]; k < iptr[i + 1]; ++k) {
+    const int o = iout[k] >> 1, s = src[o], g = gated[o], c = code[o];
+    if (iout[k] & 1) acc += cst[o] * act(c, xn[s]) * ob[o];
+    else acc += cst[o] * dact(c, xn[s]) * ob[o] * (g >= 0 ? xn[g] : 1.0f);
   }
+  xbar[n * d[0] + i] = acc;
 }
 """  # noqa: E501
 
@@ -711,6 +1321,16 @@ class GateTables:
         )
         self.dims = ti([n_in, nout])
         self.n_in, self.nout = n_in, nout
+        # inverse tables for the backward: each input slot and the outputs reading it
+        reads = [[] for _ in range(n_in)]
+        for o, (a, g) in enumerate(zip(src, gated)):
+            reads[a].append(2 * o)
+            if g >= 0:
+                reads[g].append(2 * o + 1)
+        self.inverse = (
+            ti(np.cumsum([0] + [len(r) for r in reads])),
+            ti([k for r in reads for k in r] or [0]),
+        )
 
 
 class GateApply(torch.autograd.Function):
@@ -736,6 +1356,12 @@ class GateApply(torch.autograd.Function):
         xbar = x.new_empty(x.shape)
         if x.shape[0] > 0:
             _lib(_GATE_SHADER).gate_adj(
-                xbar, obar.contiguous(), x, *T.tables, T.dims, threads=x.shape[0]
+                xbar,
+                obar.contiguous(),
+                x,
+                *T.tables,
+                *T.inverse,
+                T.dims,
+                threads=(T.n_in, x.shape[0]),
             )
         return xbar, None

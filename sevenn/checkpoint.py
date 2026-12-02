@@ -493,6 +493,16 @@ class SevenNetCheckpoint:
             KEY.CHEMICAL_SPECIES_BY_ATOMIC_NUMBER,
         ]
         dst_config.update({k: src_config[k] for k in chem_keys})
+        for head in (KEY.IS_TRAIN_BEC, KEY.IS_TRAIN_DIELECTRIC):
+            src_head = bool(src_config.get(head, False))
+            if bool(dst_config.get(head, False)) != src_head:
+                raise ValueError(
+                    f'{head} must be the same as in the checkpoint '
+                    + f'({src_head}) to append a '
+                    + 'modality: appending keeps the checkpoint\'s output heads.'
+                )
+        if compat.keep_checkpoint_layout(dst_config, src_config):
+            warnings.warn(compat.ISOTROPIC_DIELECTRIC)
 
         if dst_config[KEY.USE_MODAL_WISE_SHIFT] and (
             KEY.SHIFT not in dst_config or not isinstance(dst_config[KEY.SHIFT], str)

@@ -459,6 +459,9 @@ def build_E3_equivariant_model(
 
     for data w/o cell volume, pred_stress has garbage values
     """
+    # record the layout this build uses, so a checkpoint saved with this config
+    # keeps it (a missing key reads as the old, scalar-only layout)
+    config.setdefault(KEY._DIELECTRIC_L2, True)
     layers = OrderedDict()
 
     cutoff = config[KEY.CUTOFF]

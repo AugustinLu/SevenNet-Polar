@@ -2,13 +2,13 @@
 
 SevenNet-Polar is based on the original [SevenNet](https://github.com/sevennet-dev/sevennet) package, a graph neural network (GNN)-based interatomic potential package.
 
-This package extends SevenNet by adding support for Born Effective Charge (BEC) fitting. Additionally, it features an [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator and a LAMMPS interface that support multi-GPU execution.
+This package extends SevenNet by adding support for Born Effective Charge (BEC) fitting. Additionally, it features an [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator and a LAMMPS interface; the LAMMPS interface supports multi-GPU execution.
 
 For general information on the base SevenNet package, please refer to the [SevenNet documentation](https://sevennet.readthedocs.io/en/latest/).
 
 ## Features
  - Born Effective Charge (BEC) fitting
- - [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator (python) with multi-GPU support
+ - [Atomic Simulation Environment (ASE)](https://wiki.fysik.dtu.dk/ase/) calculator (python), on one device (CPU, CUDA or Apple GPU)
  - GPU-parallelized molecular dynamics with LAMMPS, featuring multi-GPU support
  - Pretrained GNN interatomic potential and fine-tuning interface
  - CUDA-accelerated D3 (van der Waals) dispersion
@@ -17,7 +17,14 @@ For general information on the base SevenNet package, please refer to the [Seven
 
 ## Installation and user guides
 
-Installation (including LAMMPS and D3) and user guides for the base package can be found in the [SevenNet documentation](https://sevennet.readthedocs.io/en/latest/).
+Installation (including LAMMPS and D3) and user guides for the base package can be found in the [SevenNet documentation](https://sevennet.readthedocs.io/en/latest/). SevenNet-Polar installs from this repository, after PyTorch for your machine:
+
+```bash
+git clone https://github.com/AugustinLu/SevenNet-Polar.git
+pip install ./SevenNet-Polar
+```
+
+On a Mac with Apple silicon, the Apple GPU (`device='mps'`) runs fused Metal kernels: see [docs/source/user_guide/mps.md](docs/source/user_guide/mps.md), the examples in [examples/apple_gpu](examples/apple_gpu/) and the [tutorials](tutorials/). Its LAMMPS pair style loads the checkpoint (`.pth`) itself, without `sevenn get_model`.
 
 The old README (prior to v0.12.0) can be found [here](./docs/old_readme/).
 
@@ -134,7 +141,7 @@ data:
 
 The LAMMPS interface supports applying an external electric field directly through the `pair_coeff` command by adding the `efield` keyword followed by the field vector components (in V/Å). Each atom receives the force F_b = Σ_a Z\*_ab E_a, where the first index of the Born effective charge tensor is the field direction (Z\*_ab = ∂P_a/∂r_b).
 
-> **Note (2026-09):** earlier versions of the pair styles applied the transpose of Z\* (F = Z\* E). For non-symmetric Z\* this gives wrong force components transverse to the field (about 10% of the field force for ZrO2 at 0.05 V/Å). Runs made with those versions, NVT included, should be re-examined wherever transverse forces matter.
+> **Note (2026-09):** earlier versions of the pair styles used the rows of Z\* where the force uses its columns (F_b = Σ_a Z\*_ba E_a, the transposed product). For non-symmetric Z\* this gives wrong force components transverse to the field (about 10% of the field force for ZrO2 at 0.05 V/Å). Runs made with those versions, NVT included, should be re-examined wherever transverse forces matter.
 
 **Serial Calculation:**
 
@@ -183,7 +190,7 @@ If you use SevenNet-Polar, please cite our [preprint](https://arxiv.org/abs/2607
 }
 ```
 
-If you use the Apple GPU kernels (`device='mps'`), please also cite the version of the code you used ([Zenodo](https://doi.org/10.5281/zenodo.24106383)):
+If you use the Apple GPU kernels (`device='mps'`), please also cite the code. The record of 0.3, which introduced them, is below ([Zenodo](https://doi.org/10.5281/zenodo.24106383)); the DOI of each later version is listed under the all-versions DOI given after it:
 
 ```bib
 @software{lu_sevennet_polar_0_3_2026,
@@ -192,6 +199,20 @@ If you use the Apple GPU kernels (`device='mps'`), please also cite the version 
 	publisher = {Zenodo},
 	doi = {10.5281/zenodo.24106383},
 	author = {Lu, Anh Khoa Augustin and Arai, Shungo and Park, Yutack and Han, Seungwu and Miyazaki, Tsuyoshi and Watanabe, Satoshi},
+	year = {2026},
+}
+```
+
+The chunked radial weights of the Apple GPU path (`SEVENN_MPS_RADIAL_CHUNK`) use the scheme of LeChunk, which runs the radial networks of SevenNet chunk by chunk on NVIDIA GPUs, training included ([GitHub](https://github.com/AugustinLu/lechunk), [Zenodo](https://doi.org/10.5281/zenodo.24716175)). If you use them, please also cite:
+
+```bib
+@software{lu_lechunk_2026,
+	title = {LeChunk: exact chunked radial networks for SevenNet},
+	version = {0.1.0},
+	publisher = {Zenodo},
+	doi = {10.5281/zenodo.24716175},
+	url = {https://github.com/AugustinLu/lechunk},
+	author = {Lu, Anh Khoa Augustin},
 	year = {2026},
 }
 ```

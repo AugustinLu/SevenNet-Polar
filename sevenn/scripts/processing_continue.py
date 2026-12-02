@@ -7,6 +7,10 @@ import torch
 import sevenn._keys as KEY
 import sevenn.util as util
 from sevenn.logger import Logger
+from sevenn.scripts.backward_compatibility import (
+    ISOTROPIC_DIELECTRIC,
+    keep_checkpoint_layout,
+)
 from sevenn.scripts.convert_model_modality import (
     append_modality_to_model_dct,
     get_single_modal_model_dct,
@@ -61,6 +65,8 @@ def processing_continue_v2(
         KEY.CHEMICAL_SPECIES_BY_ATOMIC_NUMBER,
     ]
     config.update({k: config_cp[k] for k in chem_keys})
+    if keep_checkpoint_layout(config, config_cp):
+        log.writeline(ISOTROPIC_DIELECTRIC)
     log.writeline(
         'chemical_species are overwritten by checkpoint. '
         + f'This model knows {config[KEY.NUM_SPECIES]} species'
@@ -156,8 +162,8 @@ def processing_continue(config: Dict[str, Any]):
     log.write('Checkpoint config is compatible\n')
 
     # for backward compat.
-    config.update({KEY._NORMALIZE_SPH: config_cp[KEY._NORMALIZE_SPH]})
-    config.update({KEY._DIELECTRIC_L2: config_cp[KEY._DIELECTRIC_L2]})
+    if keep_checkpoint_layout(config, config_cp):
+        log.writeline(ISOTROPIC_DIELECTRIC)
 
     from_epoch = checkpoint['epoch']
     optimizer_state_dict_cp = (
