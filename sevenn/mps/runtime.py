@@ -173,7 +173,8 @@ def _prepare(model, bucket: int) -> Dict[str, int]:
     model.__dict__['_mps'] = MpsState(report, plan, padded, cutoff)
     if padded:
         model.register_forward_pre_hook(_pad_hook)
-        model.register_forward_hook(_unpad_hook)
+    # always: it also drops the knot coordinates of the call (8 bytes per edge)
+    model.register_forward_hook(_unpad_hook)
     return report
 
 

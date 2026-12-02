@@ -16,6 +16,7 @@ from test_mps import (
     needs_mps,
 )
 
+import sevenn._keys as KEY
 from sevenn import mps
 
 
@@ -86,6 +87,8 @@ def test_tabulated_model_in_the_kernels_equals_upstream_table_code(monkeypatch):
     )
     out = _run(model, graph)
     assert len(calls) == report['conv_fused']
+    polar = (KEY.PRED_BORN_EFFECTIVE_CHARGES, KEY.PRED_DIELECTRIC_TENSOR)
+    assert all(k in ref_e3nn and k in out for k in polar)
     _close(ref_e3nn, out)
     model.train()  # train mode: the table module's own PyTorch code
     calls.clear()
@@ -244,7 +247,7 @@ def test_unknown_table_setting_is_an_error(value, monkeypatch):
     [
         (4.5, 5.0, 0.0, 501),  # 7net-0
         (5.5, 6.0, 0.0, 601),  # 7net-omni
-        (None, 6.0, 0.0, 601),  # SevenNet-PM-S, PM-M
+        (None, 6.0, 0.0, 601),  # SevenNet-PM-S, SevenNet-PM-M
         (3.5, 4.0, 0.0, 401),
         (4.5, 5.0, 0.5, 451),
         (None, 4.123, 0.0, 414),  # not a multiple of the step: one interval more
@@ -372,9 +375,10 @@ def _hessian_diagonal(table, r, g):
 
 def test_table_second_derivatives_equal_finite_differences():
     """RadialTableD2 (what the calculator makes of upstream's RadialTable): d2E/dr2
-    under create_graph equals finite differences, below the first knot, inside, on
-    a knot and beyond the cutoff. Upstream's _Hermite keeps t constant in its
-    backward and gives other numbers (reported upstream)."""
+    under create_graph equals finite differences, below the first knot, inside,
+    just past a knot (1e-3 A, where d2w/dr2 jumps) and beyond the cutoff.
+    Upstream's _Hermite keeps t constant in its backward and gives other numbers
+    (reported upstream)."""
     from sevenn.mps.table import RadialTableD2
     from sevenn.nn.radial_table import RadialTable
 
@@ -763,8 +767,8 @@ def test_table_yw_chunk_bounds_the_32bit_check(monkeypatch):
         TableUvu.apply(x, y, r, tab, kk, tt, 7 / 4.0, K, plan)
 
 
-# ---- after the second review: chunk values, default against explicit, rollback,
-# caches, model-level Hessian ----
+# ---- chunk values, default against explicit, rollback, caches, model-level
+# Hessian ----
 
 
 def _nacl(seed=4, n=2):
@@ -810,7 +814,7 @@ def test_chunk_values_that_mean_off_keep_the_default_tables(
 def test_default_rule_equals_the_explicit_request_and_mixed_models_compute_right(
     monkeypatch,
 ):
-    """The default (MpsRuntime.tabulate after enable) makes the same tables as
+    """The default (sevenn.mps.table.tabulate after enable) makes the same tables as
     radial_table=True, in eval mode and of the second-order class, with the same
     forces; a model with one convolution left on e3nn (exact network) gives the
     forces of the exact model, without edge padding."""
@@ -870,6 +874,8 @@ def test_default_rule_equals_the_explicit_request_and_mixed_models_compute_right
     assert float((f_mix - f_ex).abs().max()) < 1e-4 * max(
         1.0, float(f_ex.abs().max())
     )
+    # without padding too, the forward hook drops the knot coordinates of the call
+    assert '_table_coords' not in mixed.model._mps_plan.__dict__
 
 
 @needs_mps
@@ -932,6 +938,19 @@ def test_tabulate_restores_the_model_on_errors_and_skips_kernels_that_do_not_com
     assert calc.radial_knots == 0 and not any(
         isinstance(m, RadialTable) for m in calc.model.modules()
     )
+    # asked for every convolution: one whose table kernels failed keeps its
+    # exact network as the warning says, and the calculator still computes
+    with pytest.warns(UserWarning, match='did not compile'):
+        calc = SevenNetCalculator(
+            _build(_config()),
+            file_type='model_instance',
+            device='mps',
+            radial_table=True,
+        )
+    assert calc.radial_knots == 0 and not any(
+        isinstance(m, RadialTable) for m in calc.model.modules()
+    )
+    assert torch.isfinite(_forces(calc)).all()
 
 
 @needs_mps
@@ -978,6 +997,49 @@ def test_tabulated_model_instance_gets_second_derivatives():
     calc = SevenNetCalculator(model, file_type='model_instance', device='cpu')
     tables = [m for m in calc.model.modules() if isinstance(m, RadialTable)]
     assert len(tables) == 3 and all(type(m) is RadialTableD2 for m in tables)
+    assert calc.radial_knots == 64  # what it has, not 0
+    model = _build(_config())
+    tabulate_radial(model, 64)
+    with pytest.warns(UserWarning, match='already has radial tables'):
+        calc = SevenNetCalculator(
+            model, file_type='model_instance', device='cpu', radial_table=False
+        )
+    assert calc.radial_knots == 64
+
+
+def test_calculator_copies_any_model_instance_before_tabulating():
+    """radial_table=True leaves the caller's model exact also when the instance
+    comes with the default file_type='checkpoint'; radial_knots=0 is refused, not
+    replaced by the default."""
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.nn.radial_table import RadialTable
+
+    model = _build(_config())
+    calc = SevenNetCalculator(
+        model, device='cpu', radial_table=True, radial_knots=64
+    )
+    assert not any(isinstance(m, RadialTable) for m in model.modules())
+    tables = [m for m in calc.model.modules() if isinstance(m, RadialTable)]
+    assert len(tables) == 3 and calc.radial_knots == 64
+    with pytest.raises(ValueError, match='at least 2'):
+        SevenNetCalculator(
+            _build(_config()), device='cpu', radial_table=True, radial_knots=0
+        )
+
+
+def test_radial_table_true_with_torchscript_is_refused(tmp_path):
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.scripts.deploy import deploy
+    from sevenn.util import pretrained_name_to_path
+
+    fname = str(tmp_path / '7net_0.pt')
+    deploy(pretrained_name_to_path('7net-0_11July2024'), fname)
+    with pytest.raises(ValueError, match='TorchScript'):
+        SevenNetCalculator(
+            fname, file_type='torchscript', device='cpu', radial_table=True
+        )
+    calc = SevenNetCalculator(fname, file_type='torchscript', device='cpu')
+    assert calc.radial_knots == 0
 
 
 def _double_graph():
@@ -1017,7 +1079,6 @@ def _model_hessian_check():
     energy along a direction of the edge vectors (autograd, create_graph) equals
     finite differences of dE/d edge_vec with RadialTableD2, not with upstream's
     first-order table."""
-    import sevenn._keys as KEY  # noqa: N812
     from sevenn.mps.table import second_order_tables
     from sevenn.nn.radial_table import tabulate_radial
 

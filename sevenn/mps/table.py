@@ -154,7 +154,8 @@ def fused_convolution_names(model):
 
 def tabulate(model, knots: Optional[int], r_min: float, every: bool = False) -> int:
     """Radial tables for a model prepared on the Apple GPU (model.to('mps') done):
-    for the convolutions that run the fused kernels (every=True: for all of them).
+    for the convolutions that run the fused kernels (every=True: for all of them
+    but one whose table kernels do not compile).
     The tables are fitted in float64 on the CPU, as upstream does (MPS has no
     float64): the model leaves the Apple GPU, which undoes the switch, and comes
     back, which switches it again with the tables. Returns the knots, or 0 when
@@ -176,13 +177,14 @@ def tabulate(model, knots: Optional[int], r_min: float, every: bool = False) -> 
     if knots is not None and knots < 2:
         raise ValueError('radial_knots must be at least 2')
     convs = dict(_convolutions(model))
-    fused = set()
+    fused, failed = set(), set()
     for name in fused_convolution_names(model):
         # table kernels compile on first use: compile them before the network goes
         try:
             _lib(convs[name]._kernels.src_tab)
             fused.add(name)
         except RuntimeError as e:
+            failed.add(name)
             warnings.warn(
                 f'{name} keeps its exact radial network: the radial-table kernels '
                 f'did not compile: {e}'
@@ -191,7 +193,11 @@ def tabulate(model, knots: Optional[int], r_min: float, every: bool = False) -> 
         return 0
     if knots is None:
         knots = default_knots(model, 'mps', r_min)
-    others = [] if every else [name for name in convs if name not in fused]
+    # every=True: the reference-code convolutions too, but never one whose table
+    # kernels failed (its eval forward would call them)
+    others = sorted(failed) if every else [n for n in convs if n not in fused]
+    if len(others) == len(convs):
+        return 0
     device, training = next(model.parameters()).device, model.training
     try:
         model.to(

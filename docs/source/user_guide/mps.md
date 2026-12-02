@@ -152,15 +152,17 @@ from a cubic table inside the fused kernels (upstream SevenNet's `sevenn/nn/radi
 faster calls, much less memory, and so much larger systems; forces stay within about 1e-5 eV/A
 of the exact networks. `SevenNetCalculator(..., radial_table=False)` or
 `SEVENN_MPS_RADIAL_TABLE=off` keeps the exact networks; `radial_knots` sets the table size. The
-default on the Apple GPU is a 0.01 A knot step from 0 to the cutoff (501 knots for a 5 A cutoff,
-601 for 6 A; upstream uses 0.002 A), so an XPLOR `cutoff_on` given in 0.01 A is a knot. With it,
+default on the Apple GPU is a 0.01 A knot step from `radial_r_min` (0 by default) to the cutoff
+(501 knots for a 5 A cutoff, 601 for 6 A; upstream uses 0.002 A), so an XPLOR `cutoff_on` given in
+0.01 A is a knot; below `radial_r_min` the first cubic extrapolates. With it,
 forces, stress and Born charges are as close to the float64 networks as with upstream's grid and
 as the float32 networks themselves (about 5e-6 eV/A on an M5 Pro, five models). Hessians by
 autograd through the tables carry the table's second-derivative error, up to about 1e-3 eV/A^2
 (Gamma phonon frequencies within about 1e-3 THz): for them, build the calculator with
 `radial_table=False`, or with `radial_knots` for a 0.002 A step (3,001 knots for a 6 A cutoff,
-2-3e-5 eV/A^2, as the float32 networks). Tables are for inference: training keeps the exact
-networks.
+2-3e-5 eV/A^2, as the float32 networks). Tables are for inference: `sevenn train` never uses
+them, but in a calculator's model they replace the radial networks, in train mode too; build the
+calculator with `radial_table=False` to train from its model or save it.
 `SEVENN_MPS_RADIAL_CHUNK` (chunked radial weights, eval mode only) and the tables go together:
 chunking applies to the convolutions that are not tabulated.
 
@@ -169,5 +171,7 @@ chunking applies to the convolutions that are not tabulated.
 - Eval mode: linear, self-connection and gate layers give first derivatives only, and linear and
   self-connection layers treat their weights as constants (forces, stress and training are complete; for other parameter
   gradients use train mode or the CPU).
+- Radial tables: the table kernels give first derivatives only and refuse `create_graph` (see
+  Radial tables).
 - 32-bit indices: a graph above about 2^31 elements per kernel buffer is refused.
 - Autocast keeps the reference code.

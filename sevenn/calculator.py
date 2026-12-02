@@ -79,12 +79,16 @@ class SevenNetCalculator(Calculator):
             Apple GPU, on for a checkpoint whose radial networks can be tabulated
             (sevenn/mps/table.py; SEVENN_MPS_RADIAL_TABLE overrides), off
             elsewhere. True: every convolution, on any device (a model instance is
-            copied first). False: the exact radial networks.
+            copied first; not for a TorchScript model). False: the exact radial
+            networks. The tables replace the radial networks of the calculator's
+            model, in train mode too: build it with False to train from it or save
+            it. A model instance that already has tables keeps them.
         radial_knots: int | None, default=None
             Number of Hermite knots. None: on the Apple GPU a 0.01 A step on
             [radial_r_min, cutoff] (601 knots for a 6 A cutoff), 2048 elsewhere.
         radial_r_min: float, default=0.0
-            First Hermite knot in angstroms.
+            First Hermite knot in angstroms; below it the first cubic
+            extrapolates.
         """
         super().__init__(**kwargs)
         self.sevennet_config = None
@@ -284,7 +288,29 @@ class SevenNetCalculator(Calculator):
     def _radial_tables(self, model, file_type, radial_table, knots, r_min) -> int:
         """Radial tables (upstream SevenNet's sevenn/nn/radial_table.py) for the
         model on its device. Returns the knots, or 0 for the exact networks."""
-        if radial_table is False or not isinstance(self.model, AtomGraphSequential):
+        if not isinstance(self.model, AtomGraphSequential):
+            if radial_table:
+                raise ValueError(
+                    'radial_table=True needs a checkpoint or a model instance; '
+                    'a TorchScript model cannot be tabulated'
+                )
+            return 0
+        from sevenn.nn.radial_table import RadialTable
+
+        made = {
+            m.coef.shape[0] + 1
+            for m in self.model.modules()
+            if isinstance(m, RadialTable)
+        }
+        if made:  # tabulated before it reached the calculator: kept as given
+            if radial_table is False or knots not in (None, *made):
+                warnings.warn(
+                    'this model instance already has radial tables '
+                    f'({max(made)} knots); they are kept, and its exact radial '
+                    'networks cannot be restored from them'
+                )
+            return max(made)
+        if radial_table is False:
             return 0
         apple = self.device.type == 'mps'
         if apple:  # the default and SEVENN_MPS_RADIAL_TABLE: sevenn/mps/table.py
@@ -315,7 +341,7 @@ class SevenNetCalculator(Calculator):
             # SEVENN_MPS_RADIAL_CHUNK does not change this: chunking applies to what
             # is not tabulated (training, radial_table=False)
             return table.tabulate(self.model, knots, r_min)
-        if file_type == 'model_instance':  # the caller's model stays as given
+        if self.model is model:  # the caller's instance stays as given
             try:
                 self.model = copy.deepcopy(self.model)
             except Exception as e:  # e.g. a TorchScript activation
@@ -327,11 +353,13 @@ class SevenNetCalculator(Calculator):
             return table.tabulate(self.model, knots, r_min, every=True)
         from sevenn._const import DEFAULT_RADIAL_TABLE_KNOTS
 
-        knots = knots or DEFAULT_RADIAL_TABLE_KNOTS
-        device = self.device
+        if knots is None:
+            knots = DEFAULT_RADIAL_TABLE_KNOTS
         self.model.to('cpu')  # fitted in float64 on the CPU, as upstream does
-        tabulate_radial(self.model, knots, r_min)
-        self.model.to(device)
+        try:
+            tabulate_radial(self.model, knots, r_min)
+        finally:
+            self.model.to(self.device)
         return knots
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
