@@ -58,6 +58,17 @@ preferred-citation:
     - family-names: Watanabe
       given-names: Satoshi
 references:
+  - type: software
+    title: "LeChunk: exact chunked radial networks for SevenNet"
+    version: "0.1.0"
+    year: 2026
+    doi: 10.5281/zenodo.24716175
+    repository-code: "https://github.com/AugustinLu/lechunk"
+    notes: "Chunked radial networks on NVIDIA GPUs; the scheme of SEVENN_MPS_RADIAL_CHUNK"
+    authors:
+      - family-names: Lu
+        given-names: Anh Khoa Augustin
+        orcid: "https://orcid.org/0000-0003-4702-0933"
   - type: article
     title: "Scalable Parallel Algorithm for Graph Neural Network Interatomic Potentials in Molecular Dynamics Simulations"
     journal: "J. Chem. Theory Comput."

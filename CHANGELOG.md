@@ -97,7 +97,9 @@ and memory figures will be added once measured on this release.
   0.1) times `torch.mps.recommended_max_memory()` (times `PYTORCH_MPS_HIGH_WATERMARK_RATIO` when
   set below 1), and the others are chunked in chunks sized to `SEVENN_MPS_RADIAL_CHUNK_BUDGET`
   (default 0.05 of the same memory). The budgets cover the radial tensors only and do not bound
-  peak memory. Eval mode, first derivatives; off by default.
+  peak memory. Eval mode, first derivatives; off by default. The same scheme for NVIDIA GPUs,
+  training included: LeChunk (https://github.com/AugustinLu/lechunk,
+  doi:10.5281/zenodo.24716175).
 
 ### Fixed
 - **Errors inside the logger on ranks other than 0** were suppressed (`Logger.__exit__` returned

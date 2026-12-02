@@ -21,6 +21,10 @@ plentiful (most for 7net-0), faster once the unchunked call presses against memo
 (SevenNet-PM-M at 2,592 atoms: 614 against 907 ms). The largest SevenNet-PM-M force
 call within 20 GB goes from about 2,200 atoms to more than 4,000.
 
+The same scheme for SevenNet on NVIDIA GPUs (FlashTP-based kernels, training
+included) is LeChunk: https://github.com/AugustinLu/lechunk,
+doi:10.5281/zenodo.24716175.
+
 SEVENN_MPS_RADIAL_CHUNK: unset, '', '0' or 'off': off (default). 'on': chunks of
 32,769 edges, the smallest that keep the radial products on the Metal 4 matrix kernel
 (radial.py). A number: chunks of that many edges. Graphs with at most one chunk of
