@@ -456,17 +456,15 @@ void PairE3GNNParallel::compute(int eflag, int vflag) {
 
   eng_vdwl += energy_tensor.item<float>(); // accumulate energy
 
-  dE_dr = dE_dr.to(torch::kCPU);
-  torch::Tensor force_tensor = torch::zeros({graph_indexer, 3});
-
-  auto _edge_idx_src_tensor =
-      edge_idx_src_tensor.repeat_interleave(3).view({nedges, 3});
-  auto _edge_idx_dst_tensor =
-      edge_idx_dst_tensor.repeat_interleave(3).view({nedges, 3});
-
-  force_tensor.scatter_reduce_(0, _edge_idx_src_tensor, dE_dr, "sum");
-  force_tensor.scatter_reduce_(0, _edge_idx_dst_tensor, torch::neg(dE_dr),
-                               "sum");
+  // Sum the edge gradients into per-atom forces where dE_dr lives (the model's
+  // device); only the graph_indexer x 3 forces are copied to the CPU. An
+  // expanded index (no copy) selects scatter_add's fast path on the CPU.
+  const torch::Tensor edge_index_dev = input_dict.at("edge_index");
+  torch::Tensor force_tensor =
+      torch::zeros({graph_indexer, 3}, FLOAT_TYPE.device(device));
+  force_tensor.scatter_add_(0, edge_index_dev[0].unsqueeze(1).expand({nedges, 3}), dE_dr);
+  force_tensor.scatter_add_(0, edge_index_dev[1].unsqueeze(1).expand({nedges, 3}), -dE_dr);
+  force_tensor = force_tensor.cpu();
 
   auto forces = force_tensor.accessor<float, 2>();
 
@@ -583,22 +581,13 @@ void PairE3GNNParallel::compute(int eflag, int vflag) {
   }
 
   if (vflag) {
-    auto diag = inp_edge_vec * dE_dr;
-    auto s12 = inp_edge_vec.select(1, 0) * dE_dr.select(1, 1);
-    auto s23 = inp_edge_vec.select(1, 1) * dE_dr.select(1, 2);
-    auto s31 = inp_edge_vec.select(1, 2) * dE_dr.select(1, 0);
-    std::vector<torch::Tensor> voigt_list = {
-        diag, s12.unsqueeze(-1), s23.unsqueeze(-1), s31.unsqueeze(-1)};
-    auto voigt = torch::cat(voigt_list, 1);
-
-    torch::Tensor per_atom_stress_tensor = torch::zeros({graph_indexer, 6});
-    auto _edge_idx_dst6_tensor =
-        edge_idx_dst_tensor.repeat_interleave(6).view({nedges, 6});
-    per_atom_stress_tensor.scatter_reduce_(0, _edge_idx_dst6_tensor, voigt,
-                                           "sum");
-    auto virial_stress_tensor =
-        torch::neg(torch::sum(per_atom_stress_tensor, 0));
-    auto virial_stress = virial_stress_tensor.accessor<float, 1>();
+    // -sum over edges of r_ij (x) dE/dr_ij = -(r^T dE/dr), in double, on the
+    // model's device; equal to the sum of the per-atom stresses.
+    const torch::Tensor r = input_dict.at("edge_vec").detach().to(torch::kDouble);
+    torch::Tensor rf = torch::mm(r.t(), dE_dr.to(torch::kDouble)).neg().cpu();
+    auto rfa = rf.accessor<double, 2>();
+    const double virial_stress[6] = {rfa[0][0], rfa[1][1], rfa[2][2],
+                                     rfa[0][1], rfa[1][2], rfa[2][0]};
 
     virial[0] += virial_stress[0];
     virial[1] += virial_stress[1];

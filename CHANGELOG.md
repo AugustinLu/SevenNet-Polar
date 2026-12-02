@@ -2,8 +2,9 @@
 All notable changes to this project will be documented in this file.
 
 ## [SevenNet-Polar 0.3.4] - 2026-12-01
-Faster Apple GPU kernels, and larger systems on the Apple GPU as an option. Results agree with
-e3nn to float32 rounding; the CUDA, FlashTP and NVIDIA LAMMPS paths are not modified.
+A performance release: faster Apple GPU kernels, larger systems on the Apple GPU as an option, and
+faster force and virial sums in the multi-GPU LAMMPS pair style. Results agree with e3nn to
+float32 rounding; the CUDA and FlashTP model code is not modified.
 
 On an M5 Pro (PyTorch 2.14.1, ZrO2, 24 GB limit on process memory), against 0.3.3:
 - ASE step (energy, forces, stress), the user guide's table (five models): 1.2-2.1x faster at 96
@@ -56,6 +57,24 @@ On an M5 Pro (PyTorch 2.14.1, ZrO2, 24 GB limit on process memory), against 0.3.
   peak memory. Eval mode, first derivatives; off by default. The same scheme for NVIDIA GPUs,
   training included: LeChunk (https://github.com/AugustinLu/lechunk,
   doi:10.5281/zenodo.24716175).
+
+### Changed
+- **`pair_style e3gnn/parallel` sums forces and the virial where the model runs.** It copied
+  dE/dr of every edge to the CPU and summed it there with single-threaded PyTorch CPU operators
+  (`repeat_interleave`, `scatter_reduce_`, `cat`). Forces now use `scatter_add_` with an expanded
+  index and the virial is one FP64 product rᵀ·dE/dr, both on the model's device; only the per-atom
+  forces and six virial numbers are copied back. Time per MD step against 0.3.3 (a SevenNet-Polar
+  model with FlashTP, ZrO2, NPT, field along z; 20 steps, two alternating runs each):
+  - GH200 (Miyabi-G), 49,152 atoms per GPU: 0.807 to 0.671 s on 1 GPU (-17%), 0.866 to 0.710 s
+    on 8 GPUs (-18%); 2,592 atoms per GPU: -13% (1 GPU), -7% (8 GPUs);
+  - A100 80 GB PCIe, 1 GPU: -15%, -22% and -13% at 2,592, 12,000 and 49,152 atoms;
+  - RTX 4090: -11% to -14% from 2,592 to 15,972 atoms.
+
+  Peak GPU memory is unchanged. With the model on the CPU, the two sums alone (3.93 M edges,
+  PyTorch 2.5.1) take 2.4-3.2x less time than before at one thread on Xeon CPUs and 1.9x less on
+  Grace; with all 72 cores of Grace the gain is small (1.1x). Forces agree with 0.3.3 to FP32
+  rounding (at most 1.2e-5 eV/Å); the virial is now summed in double instead of FP32, which moves
+  the pressure by at most 3.2e-4 relative (0.23 bar in any component).
 
 ### Fixed
 - **Errors inside the logger on ranks other than 0** were suppressed (`Logger.__exit__` returned
