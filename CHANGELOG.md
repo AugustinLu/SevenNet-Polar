@@ -47,7 +47,7 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
   need, the exact radial networks and train mode (`model.train()`); it suggested `radial_table=False`
   alone, which gives none in eval mode (0.3.4 corrected the same advice in its other errors).
 
-## [SevenNet-Polar 0.3.4] - 2026-12-01
+## [SevenNet-Polar 0.3.4] - 2026-12-02
 A performance release: faster Apple GPU kernels, larger systems on the Apple GPU as an option, and
 faster force and virial sums in the multi-GPU LAMMPS pair style. Results agree with e3nn to
 float32 rounding; the CUDA and FlashTP model code is not modified.
