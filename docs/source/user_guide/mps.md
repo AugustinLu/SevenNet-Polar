@@ -57,12 +57,14 @@ pair styles, which take deployed `.pt` models). The binary uses the Python envir
 the patch.
 
 ```bash
+git clone -b stable_22Jul2025_update4 --depth 1 https://github.com/lammps/lammps.git lammps
 sevenn patch_lammps ./lammps
 cd lammps && mkdir build && cd build
 cmake ../cmake -DBUILD_MPI=no -DBUILD_OMP=no && make -j 8
 ```
 
-Plugin for `pip install lammps`, from an installed SevenNet:
+Plugin for `pip install lammps mpich`, from an installed SevenNet (needs `clang++` and a Python with
+a shared `libpython`, as conda and Homebrew Pythons have):
 
 ```bash
 SRC="$(python -c "import sevenn.mps.lammps.patch as p; print(p.SRC)")"
@@ -84,7 +86,7 @@ fixed an NVIDIA pair style, 0.3.2 padded training batches, 0.3.3 moved the code 
 subpackage), measured with 0.3.3.
 
 Energy, forces and stress per ASE call (ms): the median of 10 calls after 3 warm-up calls, averaged
-over two runs (one on the CPU):
+over two runs on the GPU; one run on the CPU. 7net-omni uses its `mpa` modality.
 
 | Model, atoms | CPU | e3nn on GPU | 0.3 to 0.3.3 | 0.3.4 |
 |---|---|---|---|---|
@@ -104,8 +106,10 @@ over two runs (one on the CPU):
 | SevenNet-PM-M, 768 |  | > 24 GB | 408 | 162 |
 | SevenNet-PM-M, 1,500 |  |  | > 24 GB | > 24 GB |
 
-Largest force call (atoms) that ran within the 24 GB limit, on the ladder 96, 324, 768, 1,500,
-2,592, 4,116, 6,144, 8,748, 12,000, 15,972, 20,736, 26,364, ...: the next size stopped.
+Largest force call (atoms) that ran within the 24 GB limit, one run per size, on the ladder 96, 324,
+768, 1,500, 2,592, 4,116, 6,144, 8,748, 12,000, 15,972, 20,736, 26,364, ...: the next size stopped.
+SevenNet-PM-S, 7net-0 and 7net-omni from a benchmark of 27-28 November, 7net-l3i5 and SevenNet-PM-M
+from 1 December; another load on the machine gives other limits.
 
 | Model | e3nn on GPU | 0.3 to 0.3.3 | 0.3.4 | 0.3.4, `SEVENN_MPS_RADIAL_CHUNK=auto` |
 |---|---|---|---|---|
@@ -122,21 +126,23 @@ Largest force call (atoms) that ran within the 24 GB limit, on the ladder 96, 32
 
 A force call keeps the per-edge weights of every convolution for its backward pass, and at large
 sizes they dominate its memory. With `SEVENN_MPS_RADIAL_CHUNK` set, each convolution keeps only the
-radial basis and runs its radial network per chunk of edges, again in the backward pass: the peak
-memory of a force call falls by 74-87%, for 7-46% more time while memory is plentiful.
+radial basis and runs its radial network per chunk of edges, again in the backward pass. With `on`,
+in force calls on an M5 Pro (SevenNet-PM-S at 4,116 atoms, SevenNet-PM-M 1,500, 7net-0 8,748,
+7net-l3i5 4,116, 7net-omni 1,500), PyTorch's peak allocation fell by 74-87% and the GPU memory
+pool by 48-80%, for 7-46% more time; process memory, which the size table above counts, falls
+less, because the radial tensors are only part of it.
 
 | `SEVENN_MPS_RADIAL_CHUNK` | Effect |
 |---|---|
 | unset, `0` or `off` | off (default) |
-| `on` | every convolution chunked, in chunks of 32,769 edges |
-| a number | chunks of that many edges (so `1` means one-edge chunks, not "on") |
-| `auto` | a convolution keeps the usual path while the radial tensors it keeps fit in a per-call budget, `SEVENN_MPS_RADIAL_KEEP` (default 0.1) times `torch.mps.recommended_max_memory()` (times `PYTORCH_MPS_HIGH_WATERMARK_RATIO` when that is below 1); the others are chunked, in chunks sized to `SEVENN_MPS_RADIAL_CHUNK_BUDGET` (default 0.05 of the same memory) |
+| `on` | chunks of 32,769 edges; a graph with at most that many edges runs the usual path |
+| a number | chunks of that many edges, likewise (so `1` means one-edge chunks, not "on") |
+| `auto` | a convolution keeps the usual path while the radial tensors it keeps fit in a per-call budget, `SEVENN_MPS_RADIAL_KEEP` (default 0.1) times `torch.mps.recommended_max_memory()` (times `PYTORCH_MPS_HIGH_WATERMARK_RATIO` when that is between 0 and 1); the others are chunked, also small ones, in chunks of 8,192 to 32,769 edges sized to `SEVENN_MPS_RADIAL_CHUNK_BUDGET` (default 0.05 of the same memory) |
 
-The budgets count the radial tensors only; they do not bound the peak memory of a call. Chunking
-covers eval mode and first derivatives (energy, forces, stress, polar heads), which is what MD and
-inference need; train mode keeps the usual path, and second derivatives raise an error. On an M5
-Pro within 24 GB of process memory, `auto` raised the largest force call from 4,116 to 20,736
-atoms (SevenNet-PM-S), from 8,748 to 26,364 (7net-0) and from 768 to 2,592 (7net-omni). The same
+The budgets count the radial tensors only; they do not bound the peak memory of a call, and they
+assume one model call at a time. Chunking covers eval mode and first derivatives (energy, forces, stress, polar heads), which is what MD and
+inference need; train mode keeps the usual path, and second derivatives raise an error. The
+largest sizes with `auto` are in the Performance section. The same
 scheme for NVIDIA GPUs, training included, is [LeChunk](https://github.com/AugustinLu/lechunk).
 
 ## Radial tables

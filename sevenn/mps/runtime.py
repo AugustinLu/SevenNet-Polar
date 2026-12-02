@@ -59,7 +59,7 @@ def _device_type_after(model, fn) -> Optional[str]:
 
 def _cuda_only(model) -> None:
     """Refuse tensor products that only CUDA can run (cuEquivariance, FlashTP,
-    OpenEquivariance, LunaTP), before anything is moved or changed."""
+    OpenEquivariance), before anything is moved or changed."""
     names = sorted(
         {
             type(m.convolution).__name__
@@ -77,8 +77,8 @@ def _cuda_only(model) -> None:
     if names:
         raise ValueError(
             f'the Apple GPU runs the e3nn tensor product, and this model has '
-            f'{", ".join(names)}: build it without enable_cueq, enable_flash, '
-            f'enable_oeq or enable_lunatp'
+            f'{", ".join(names)}: build it without enable_cueq, enable_flash '
+            f'or enable_oeq'
         )
 
 

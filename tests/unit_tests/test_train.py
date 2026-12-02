@@ -388,6 +388,103 @@ def test_data_weight(graph_dataset_path, tmp_path):
     assert np.allclose(loss['Stress_Loss'], 6017.568847 * 1.0)
 
 
+def _dielectric_only_config(overwrite=None):
+    cfg = get_config(
+        {
+            'shift': 0.0,
+            'scale': 1.0,
+            'conv_denominator': 5.0,
+            'is_train_dielectric': True,
+            'is_train_bec': False,
+            'dielectric_loss_weight': 1.0,
+        }
+    )
+    if overwrite:
+        cfg.update(overwrite)
+    return cfg
+
+
+def _write_checkpoint(cfg, path, drop_layout_key=False):
+    import sevenn
+    from sevenn.model_build import build_E3_equivariant_model
+
+    model = build_E3_equivariant_model(cfg)
+    trainer = Trainer.from_config(model, cfg)  # type: ignore
+    saved = dict(cfg, version=sevenn.__version__)
+    if drop_layout_key:  # as written before _dielectric_l2 existed
+        saved.pop('_dielectric_l2')
+    trainer.write_checkpoint(path, config=saved, epoch=3)
+
+
+def _continue_from(path):
+    return {
+        'continue': {
+            'checkpoint': path,
+            'reset_optimizer': True,
+            'reset_scheduler': True,
+            'reset_epoch': False,
+        }
+    }
+
+
+def test_continue_keeps_an_old_dielectric_layout(tmp_path):
+    """sevenn train continuing a dielectric-only checkpoint written before
+    _dielectric_l2 existed keeps its scalar-only last layer, so its weights load."""
+    from sevenn.model_build import build_E3_equivariant_model
+
+    path = str(tmp_path / 'old.pth')
+    old = _dielectric_only_config({'_dielectric_l2': False})
+    _write_checkpoint(old, path, drop_layout_key=True)
+    cfg = _dielectric_only_config(_continue_from(path))
+    with Logger().switch_file(str(tmp_path / 'log.sevenn')):
+        state_dicts, epoch = processing_continue_v2(cfg)
+    assert epoch == 4
+    assert cfg['_dielectric_l2'] is False
+    build_E3_equivariant_model(cfg).load_state_dict(state_dicts[0], strict=True)
+    assert 'isotropic' in (tmp_path / 'log.sevenn').read_text()
+
+
+def test_continue_keeps_a_new_dielectric_layout(tmp_path):
+    from sevenn.model_build import build_E3_equivariant_model
+
+    path = str(tmp_path / 'new.pth')
+    _write_checkpoint(_dielectric_only_config(), path)
+    cfg = _dielectric_only_config(_continue_from(path))
+    with Logger().switch_file(str(tmp_path / 'log.sevenn')):
+        state_dicts, _ = processing_continue_v2(cfg)
+    assert cfg['_dielectric_l2'] is True
+    build_E3_equivariant_model(cfg).load_state_dict(state_dicts[0], strict=True)
+
+
+def test_finetune_adds_a_dielectric_head_to_a_scalar_last_layer(tmp_path):
+    """A checkpoint without a dielectric head has a scalar-only last layer; a
+    dielectric head added in fine-tuning keeps it, so the weights load."""
+    from sevenn.model_build import build_E3_equivariant_model
+
+    path = str(tmp_path / 'plain.pth')
+    _write_checkpoint(
+        get_config({'shift': 0.0, 'scale': 1.0, 'conv_denominator': 5.0}), path
+    )
+    cfg = _dielectric_only_config(_continue_from(path))
+    with Logger().switch_file(str(tmp_path / 'log.sevenn')):
+        state_dicts, _ = processing_continue_v2(cfg)
+    assert cfg['_dielectric_l2'] is False
+    missing, unexpected = build_E3_equivariant_model(cfg).load_state_dict(
+        state_dicts[0], strict=False
+    )
+    assert missing and all('dielectric' in k for k in missing)
+    assert not unexpected
+
+
+def test_builder_records_the_dielectric_layout():
+    from sevenn.model_build import build_E3_equivariant_model
+
+    cfg = _dielectric_only_config()
+    cfg.pop('_dielectric_l2', None)
+    build_E3_equivariant_model(cfg)
+    assert cfg['_dielectric_l2'] is True
+
+
 def _write_empty_checkpoint():
     from sevenn.model_build import build_E3_equivariant_model
 

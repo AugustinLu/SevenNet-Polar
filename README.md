@@ -17,7 +17,14 @@ For general information on the base SevenNet package, please refer to the [Seven
 
 ## Installation and user guides
 
-Installation (including LAMMPS and D3) and user guides for the base package can be found in the [SevenNet documentation](https://sevennet.readthedocs.io/en/latest/).
+Installation (including LAMMPS and D3) and user guides for the base package can be found in the [SevenNet documentation](https://sevennet.readthedocs.io/en/latest/). SevenNet-Polar installs from this repository, after PyTorch for your machine:
+
+```bash
+git clone https://github.com/AugustinLu/SevenNet-Polar.git
+pip install ./SevenNet-Polar
+```
+
+On a Mac with Apple silicon, the Apple GPU (`device='mps'`) runs fused Metal kernels: see [docs/source/user_guide/mps.md](docs/source/user_guide/mps.md), the examples in [examples/apple_gpu](examples/apple_gpu/) and the [tutorials](tutorials/). Its LAMMPS pair style loads the checkpoint (`.pth`) itself, without `sevenn get_model`.
 
 The old README (prior to v0.12.0) can be found [here](./docs/old_readme/).
 
@@ -183,7 +190,7 @@ If you use SevenNet-Polar, please cite our [preprint](https://arxiv.org/abs/2607
 }
 ```
 
-If you use the Apple GPU kernels (`device='mps'`), please also cite the version of the code you used ([Zenodo](https://doi.org/10.5281/zenodo.24106383)):
+If you use the Apple GPU kernels (`device='mps'`), please also cite the code. The record of 0.3, which introduced them, is below ([Zenodo](https://doi.org/10.5281/zenodo.24106383)); the DOI of each later version is listed under the all-versions DOI given after it:
 
 ```bib
 @software{lu_sevennet_polar_0_3_2026,
