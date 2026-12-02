@@ -548,8 +548,8 @@ void PairE3GNNParallel::compute(int eflag, int vflag) {
       double c_zy = bec_cart[graph_idx][7] - bec_mean[7];
       double c_zz = bec_cart[graph_idx][8] - bec_mean[8];
 
-      // Z*_ab = dP_a/dr_b: the FIRST index is the field index (the model's
-      // convention -- see polar_output.py -- and the DFT labels'). The field
+      // Z*_ab = dP_a/dr_b: the FIRST index is the field index (the order of
+      // the DFT labels, which training and the model output keep). The field
       // force is therefore F_b = sum_a Z*_ab E_a, i.e. F = Z*^T E: a COLUMN
       // of Z*, not a row. Earlier versions used the row (F = Z* E), which is
       // wrong for any non-symmetric Z* (about 10% of the field force, in the
