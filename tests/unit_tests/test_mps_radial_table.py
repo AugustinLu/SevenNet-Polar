@@ -1027,6 +1027,32 @@ def test_calculator_copies_any_model_instance_before_tabulating():
         )
 
 
+def _twice(x: torch.Tensor) -> torch.Tensor:
+    return 2.0 * x
+
+
+def test_model_instance_with_a_torchscript_function_is_copied():
+    """With some PyTorch versions e3nn's spherical harmonics hold a TorchScript
+    function, which copy.deepcopy refuses; the calculator's copy shares it."""
+    import copy
+
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.nn.radial_table import RadialTable
+
+    model = _build(_config())
+    sph = model._modules['edge_embedding']
+    sph.scripted = torch.jit.script(_twice)  # what such an e3nn module holds
+    with pytest.raises(Exception, match='pickle'):
+        copy.deepcopy(model)
+    calc = SevenNetCalculator(
+        model, file_type='model_instance', device='cpu', radial_table=True,
+        radial_knots=64,
+    )
+    assert calc.model._modules['edge_embedding'].scripted is sph.scripted
+    assert not any(isinstance(m, RadialTable) for m in model.modules())
+    assert len([m for m in calc.model.modules() if isinstance(m, RadialTable)]) == 3
+
+
 def test_radial_table_true_with_torchscript_is_refused(tmp_path):
     from sevenn.calculator import SevenNetCalculator
     from sevenn.scripts.deploy import deploy

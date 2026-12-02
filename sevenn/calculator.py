@@ -23,6 +23,19 @@ from sevenn.train.dataload import unlabeled_atoms_to_graph
 torch_script_type = torch.jit._script.RecursiveScriptModule
 
 
+def _copy_model(model):
+    """copy.deepcopy of a model, sharing the TorchScript functions its modules hold
+    (e3nn's spherical harmonics with some PyTorch versions): they cannot be copied,
+    and they keep no state."""
+    memo = {
+        id(v): v
+        for m in model.modules()
+        for v in vars(m).values()
+        if isinstance(v, torch.jit.ScriptFunction)
+    }
+    return copy.deepcopy(model, memo)
+
+
 class SevenNetCalculator(Calculator):
     """Supporting properties:
     'free_energy', 'energy', 'forces', 'stress', 'energies'
@@ -343,7 +356,7 @@ class SevenNetCalculator(Calculator):
             return table.tabulate(self.model, knots, r_min)
         if self.model is model:  # the caller's instance stays as given
             try:
-                self.model = copy.deepcopy(self.model)
+                self.model = _copy_model(self.model)
             except Exception as e:  # e.g. a TorchScript activation
                 raise ValueError(
                     f'radial_table with a model instance copies the model first, '
