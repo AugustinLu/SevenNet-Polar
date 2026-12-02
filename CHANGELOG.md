@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
-## [SevenNet-Polar 0.3.5] - Unreleased
+## [SevenNet-Polar 0.3.5] - 2026-12-02
 Radial networks as tables on the Apple GPU, for inference, by default for checkpoints.
 
 ### Added
@@ -23,14 +23,14 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
   networks, in train mode too, so build it with `radial_table=False` to train from it or save
   it. Hessians by autograd through the tables are within about
   1e-3 eV/A^2 at this grid: use `radial_table=False` (or a 0.002 A grid through `radial_knots`)
-  for them. M5 Pro, ZrO2, against 0.3.4 (measured with 512 knots, 511 for 7net-0 and 517 for
-  7net-omni): ASE step 1.2-1.5x faster (96 to 768 atoms); MD 1.4-1.5x at 768 atoms
-  (SevenNet-PM-S, 7net-0, 7net-omni) and 2,592 atoms (SevenNet-PM-S), with MPS memory at 768
-  atoms down from 2.2 to 0.2 GB (7net-omni: 8.8 to 2.2 GB); at 6,144 atoms 2.0x faster than
-  0.3.4 with chunked radial weights (SevenNet-PM-S). Largest force call within 24 GB:
-  SevenNet-PM-S 49,152 atoms (0.3.4 chunked: 20,736), 7net-0 69,984 (26,364), 7net-omni 12,000
-  (2,592). Mac mini M2 (8 GB): SevenNet-PM-S and 7net-0 up to 6,144 atoms within 5 GB (0.3.4:
-  324 and 768). Forces agree with the CPU to 1e-5 eV/A, as the exact networks do.
+  for them. M5 Pro, ZrO2, against the 0.3.4 release in the same run: ASE step 1.1-1.5x faster
+  (96 to 768 atoms); MD 1.4-1.5x at 768 atoms (SevenNet-PM-S, 7net-0, 7net-omni) and 1.6x at 2,592
+  atoms (SevenNet-PM-S), with MPS memory at 768 atoms down from 2.2 to 0.2 GB (7net-omni: 8.8 to
+  2.2 GB); at 6,144 atoms 2.1x faster than 0.3.4 with chunked radial weights (SevenNet-PM-S).
+  Largest force call within 24 GB: SevenNet-PM-S 58,956 atoms (0.3.4 chunked: 20,736), 7net-0
+  69,984 (26,364), 7net-omni 12,000 (2,592). Mac mini M2 (8 GB): SevenNet-PM-S and 7net-0 up to
+  6,144 atoms within 5 GB (0.3.4: 324 and 768), and 7net-omni at 96 atoms (0.3.4: none); the user
+  guide has both machines. Forces agree with the CPU to 1e-5 eV/A, as the exact networks do.
 - `sevenn/nn/radial_table_d2.py`: upstream's tables with second derivatives in r (below).
 
 ### Changed
@@ -51,6 +51,14 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
   that is differentiable in r; upstream's CUDA-kernel tables (`kernel=True`) of a model
   tabulated before it reaches the calculator keep their first-order backward. The Metal table
   kernels have first derivatives only and raise an error under `create_graph`.
+
+### Known issues
+- **`e3gnn/parallel` with CUDA-aware MPI** can give slightly wrong forces that change from run to
+  run when a subdomain is narrower than the pair cutoff plus the neighbor skin, so that LAMMPS
+  exchanges ghost atoms in more than one swap per direction. Larger subdomains are not affected.
+  The communication code comes from upstream SevenNet, so every SevenNet-Polar release has it.
+  Workarounds: `OFF_E3GNN_PARALLEL_CUDA_MPI=1` (communication through host buffers), or a neighbor
+  skin small enough that the cutoff plus the skin fits in one subdomain.
 
 ## [SevenNet-Polar 0.3.4] - 2026-12-02
 A performance release: faster Apple GPU kernels, larger systems on the Apple GPU as an option, and
