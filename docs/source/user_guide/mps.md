@@ -78,19 +78,42 @@ files; per-atom stress is not available.
 ## Performance
 
 ZrO2, energy, forces and stress per ASE call (ms): the median of 10 calls after 3 warm-up calls,
-averaged over two runs on the GPU (one on the CPU); MacBook Pro M5 Pro (48 GB), PyTorch 2.14.1:
+averaged over two runs on the GPU (one on the CPU); MacBook Pro M5 Pro (48 GB), PyTorch 2.14.1.
+Fused: this release; e3nn on the GPU and the CPU: the reference code, unchanged since 0.3.3 and
+measured with it:
 
 | Model, atoms | fused | e3nn on GPU | CPU |
 |---|---|---|---|
-| 7net-0, 96 | 15.9 | 145 | 271 |
-| 7net-0, 768 | 65.1 | 1,011 | |
-| 7net-l3i5, 96 | 22.5 | 380 | 693 |
-| 7net-l3i5, 768 | 103 | > 20 GB | |
-| SevenNet-PM-S, 96 | 19.0 | 254 | 488 |
-| SevenNet-PM-S, 768 | 76.8 | > 20 GB | |
+| 7net-0, 96 | 12.7 | 145 | 271 |
+| 7net-0, 768 | 33.3 | 1,011 | |
+| 7net-l3i5, 96 | 17.3 | 380 | 693 |
+| 7net-l3i5, 768 | 60.5 | > 20 GB | |
+| SevenNet-PM-S, 96 | 14.1 | 254 | 488 |
+| SevenNet-PM-S, 768 | 43.6 | > 20 GB | |
 
 "> 20 GB": stopped at the memory cap of the measurement; empty: not measured. Training numbers:
 `examples/apple_gpu/README.md`.
+
+## Chunked radial weights (larger systems)
+
+A force call keeps the per-edge weights of every convolution for its backward pass, and at large
+sizes they dominate its memory. With `SEVENN_MPS_RADIAL_CHUNK` set, each convolution keeps only the
+radial basis and runs its radial network per chunk of edges, again in the backward pass: the peak
+memory of a force call falls by 74-87%, for 7-46% more time while memory is plentiful.
+
+| `SEVENN_MPS_RADIAL_CHUNK` | Effect |
+|---|---|
+| unset, `0` or `off` | off (default) |
+| `on` | every convolution chunked, in chunks of 32,769 edges |
+| a number | chunks of that many edges (so `1` means one-edge chunks, not "on") |
+| `auto` | a convolution keeps the usual path while the radial tensors it keeps fit in a per-call budget, `SEVENN_MPS_RADIAL_KEEP` (default 0.1) times `torch.mps.recommended_max_memory()` (times `PYTORCH_MPS_HIGH_WATERMARK_RATIO` when that is below 1); the others are chunked, in chunks sized to `SEVENN_MPS_RADIAL_CHUNK_BUDGET` (default 0.05 of the same memory) |
+
+The budgets count the radial tensors only; they do not bound the peak memory of a call. Chunking
+covers eval mode and first derivatives (energy, forces, stress, polar heads), which is what MD and
+inference need; train mode keeps the usual path, and second derivatives raise an error. On an M5
+Pro within 24 GB of process memory, `auto` raised the largest force call from 4,116 to 20,736
+atoms (SevenNet-PM-S), from 8,748 to 26,364 (7net-0) and from 768 to 2,592 (7net-omni). The same
+scheme for NVIDIA GPUs, training included, is [LeChunk](https://github.com/AugustinLu/lechunk).
 
 ## Limits
 
