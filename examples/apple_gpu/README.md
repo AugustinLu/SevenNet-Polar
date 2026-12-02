@@ -30,7 +30,7 @@ lists; moving it away (`model.to('cpu')`) undoes it. The model object is changed
 The 0.3 options (`mps_opt`, `mps_edge_bucket`, `SEVENNET_MPS_OPT`, `--enable_mps`) are gone in 0.3.3.
 
 A model built with cuEquivariance, FlashTP or OpenEquivariance cannot move to the Apple GPU (error). The fused
-kernels need `torch.mps.compile_shader`, public from PyTorch 2.7; 0.3.3 is tested on PyTorch 2.14 and 2.15 (SevenNet-Polar
+kernels need `torch.mps.compile_shader`, public from PyTorch 2.7; 0.3.4 is tested on PyTorch 2.14 and 2.15 (SevenNet-Polar
 0.3 on 2.10 to 2.15; on 2.7 to 2.9 it ran checkpoints, but a model on the GPU could not be deep-copied). PyTorch 2.6, or
 weights other than float32, run the reference code on the GPU with a warning. Before PyTorch 2.6 the GPU cannot run SevenNet at all (no `scatter_reduce` on MPS), so the move stops with an
 error. A module the kernels do not cover (a uvu path whose input and output multiplicities differ, a gate activation
@@ -59,14 +59,14 @@ train mode (16 s and 4 GB in all for 7net-omni at 96 atoms, measured with 0.3). 
 
 | model, batch | e3nn: step, memory kept for backward | fused: step, memory kept |
 |---|---|---|
-| SevenNet-PM-S, 4 × 96 atoms | 2,530 ms, 5.56 GB | 113 ms, 1.25 GB |
-| SevenNet-PM-M, 4 × 12 atoms | 2,590 ms, 3.91 GB | 148 ms, 0.71 GB |
-| 7net-0, 4 × 96 atoms | 1,370 ms, 3.70 GB | 90 ms, 0.93 GB |
-| 7net-l3i5, 2 × 96 atoms | 2,050 ms, 4.12 GB | 92 ms, 0.69 GB |
+| SevenNet-PM-S, 4 × 96 atoms | 2,530 ms, 5.56 GB | 74.5 ms, 0.99 GB |
+| SevenNet-PM-M, 4 × 12 atoms | 2,590 ms, 3.91 GB | 62.7 ms, 0.45 GB |
+| 7net-0, 4 × 96 atoms | 1,370 ms, 3.70 GB | 60.3 ms, 0.76 GB |
+| 7net-l3i5, 2 × 96 atoms | 2,050 ms, 4.12 GB | 61.8 ms, 0.61 GB |
 
-SevenNet-Polar 0.3.3, PyTorch 2.14.1, M5 Pro, plugged in; one repeated batch of rattled ZrO2 cells (Adam with
-learning rate 0, so the inputs stay fixed), median of six steps after three; the reference code through
-`SEVENN_DISABLE_MPS=1`. Gradients equal to e3nn within 1.4e-6 relative, forces within 7.2e-6 eV/Å. Without a cap on
+PyTorch 2.14.1, M5 Pro, plugged in; one repeated batch of rattled ZrO2 cells (Adam with learning rate 0, so
+the inputs stay fixed), median of six steps after three. Fused: SevenNet-Polar 0.3.4, mean of two runs; e3nn: the
+reference code through `SEVENN_DISABLE_MPS=1`, unchanged since 0.3.3 and measured with it. Gradients equal to e3nn within 1.4e-6 relative, forces within 7.2e-6 eV/Å. Without a cap on
 the MPS allocator, the e3nn run of SevenNet-PM-S passed 20 GB of process footprint, the limit of these runs; it was
 measured with `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.3`. Through `Trainer`, a 7net-0 fine-tune epoch of 8 structures took 0.24 s
 against 2.9 s (measured with 0.3).
