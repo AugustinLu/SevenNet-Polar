@@ -29,7 +29,9 @@ def atoms_mol():
 
 @pytest.fixture(scope='module')
 def sevennet_0_cal():
-    return SevenNetCalculator('7net-0_11July2024')
+    # the reference values are of the exact radial networks; device='auto' is the
+    # Apple GPU on a Mac, where checkpoints get radial tables by default
+    return SevenNetCalculator('7net-0_11July2024', radial_table=False)
 
 
 @pytest.fixture(scope='module')

@@ -359,30 +359,40 @@ def generate_msl(
     grouped: Optional[bool] = None,
     spec: Optional[Dict] = None,
     layout: Optional[Dict] = None,
+    table: bool = False,
 ) -> str:
     """MSL source of one convolution's kernels, coefficients inline.
 
     tangents None: uvu_fwd (F), uvu_adj_x (X), uvu_adj_yw (YW) and uvu_sum_y.
     tangents (hx, hy, hw): the backward of the first backward B(o, x, y, w) = (X, YW)
     for the tangents xd, yd, wd of its outputs, each present if flagged, as
-    uvu_fwd_t, uvu_adj_x_t, uvu_adj_yw_t (and uvu_sum_y):
-      o-bar = F(xd, y, w) + F(x, yd, w) + F(x, y, wd)
-      x-bar = X(o, yd, w) + X(o, y, wd)
-      y-bar = YWy(o, xd, w) + YWy(o, x, wd), w-bar = YWw(o, xd, y) + YWw(o, x, yd)
-    Branches with a common output are summed inside one kernel that reads the shared
-    inputs once per edge (the multi-level reuse of LunaTP, arXiv:2610.18393).
+    uvu_fwd_t, uvu_adj_x_t, uvu_adj_yw_t (and uvu_sum_y): o-bar = F(xd, y, w) + F(x,
+    yd, w) + F(x, y, wd) x-bar = X(o, yd, w) + X(o, y, wd) y-bar = YWy(o, xd, w) +
+    YWy(o, x, wd), w-bar = YWw(o, xd, y) + YWw(o, x, yd) Branches with a common
+    output are summed inside one kernel that reads the shared inputs once per edge
+    (the multi-level reuse of LunaTP, arXiv:2610.18393).
+
+    table True (eval, first order only): the weights are not read from w (E, nw) but
+    interpolated from a radial table, upstream SevenNet's cubic Hermite tables
+    (sevenn/nn/radial_table.py), in the layout of its fused CUDA kernels (MDIL-SNU/
+    SevenNet a270fc1): tab (K - 1, nw, 4), one float4 per weight and knot interval,
+    the cubic in t = (r - r_k) / h. Per edge kk[e] is the interval and tt[e] = t. F
+    and X take (tab, kk, tt) in place of w; uvu_adj_yw writes no weight gradient but
+    contracts it with dw/dt in registers, sum over its weights of dE/dw dw/dt, one
+    partial sum per row of the y temporary in rtmp (the caller sums the rows and
+    multiplies by 1/h).
 
     Grid (channel u, node or edge, group g). In the kernels x<k>, y<j>, o<k> are
     values at e3nn indices (channel 0 offset) of the input, the filter and the output
     or its cotangent, dx<k> and dy<j> those of the tangents; b<j> is the gradient of
-    y<j>.
-    Slots and paths of an irrep with fewer channels than the largest are guarded by
-    if (u < mul). Every group owns its outputs; the gradient of y is summed over
-    channels and groups: by simd_sum over 32 channels where possible (a warp-shuffle
-    reduction in LunaTP), then over the rows of a temporary (uvu_sum_y), one row per
-    edge if there is only one.
-
-    """
+    y<j>. Slots and paths of an irrep with fewer channels than the largest are
+    guarded by if (u < mul). Every group owns its outputs; the gradient of y is
+    summed over channels and groups: by simd_sum over 32 channels where possible (a
+    warp-shuffle reduction in LunaTP), then over the rows of a temporary (uvu_sum_y),
+    one row per edge if there is only one.
+"""
+    if table and tangents is not None:
+        raise ValueError('radial-table kernels have first derivatives only')
     S = spec if spec is not None else _spec(tp, tol)
     L = layout if layout is not None else kernel_layout(S, grouped)
     nx, ny, nw, nout, mul = S['nx'], S['ny'], S['nw'], S['nout'], S['mul']
@@ -420,6 +430,11 @@ def generate_msl(
         return '' if P['mul'] == mul else f'if (u < {P["mul"]}) '
 
     def wload(P):
+        if table:
+            return (
+                f'const float4 c = ce[{P["w"]} + u]; '
+                'const float wv = rt_cubic(c, te);'
+            )
         return f'const float wv = we[{P["w"]} + u];' + (
             f' const float wdv = wde[{P["w"]} + u];' if hw else ''
         )
@@ -435,7 +450,13 @@ def generate_msl(
         lines.append(f'device const float* ye = y + e * {ny};')
         if hy:
             lines.append(f'device const float* yde = yd + e * {ny};')
-        lines.append(f'device const float* we = w + e * {nw};')
+        if table:
+            lines.append(
+                f'device const float4* ce = tab + kk[e] * {nw}; '
+                'const float te = tt[e];'
+            )
+        else:
+            lines.append(f'device const float* we = w + e * {nw};')
         if hw:
             lines.append(f'device const float* wde = wd + e * {nw};')
         return nl.join(lines)
@@ -463,6 +484,11 @@ def generate_msl(
             f'    case {gi}: {{\n{c}\n      break;\n    }}' for gi, c in cases
         )
 
+    w_arg = (
+        'device const float4* tab, device const int* kk, device const float* tt'
+        if table
+        else 'device const float* w'
+    )
     xd_arg = 'device const float* xd, ' if hx else ''
     yd_arg = 'device const float* yd, ' if hy else ''
     wd_arg = 'device const float* wd, ' if hw else ''
@@ -518,10 +544,18 @@ def generate_msl(
       {store}""",
             )
         )
+    helpers = (
+        'inline float rt_cubic(float4 c, float t) '
+        '{ return fma(fma(fma(c.w, t, c.z), t, c.y), t, c.x); }\n'
+        'inline float rt_dcubic(float4 c, float t) '
+        '{ return fma(fma(3.0f * c.w, t, 2.0f * c.z), t, c.y); }\n'
+        if table
+        else ''
+    )
     src = f"""#include <metal_stdlib>
 using namespace metal;
-kernel void uvu_fwd{sfx}(device float* out, device const float* x, {xd_arg}device const float* y, {yd_arg}
-    device const float* w, {wd_arg}device const int* src, device const int* perm, device const int* offs,
+{helpers}kernel void uvu_fwd{sfx}(device float* out, device const float* x, {xd_arg}device const float* y, {yd_arg}
+    {w_arg}, {wd_arg}device const int* src, device const int* perm, device const int* offs,
     uint3 pos [[thread_position_in_grid]]) {{
   const int u = pos.x, n = pos.y, g = pos.z;
   device float* p = out + n * {nout};
@@ -587,7 +621,7 @@ kernel void uvu_fwd{sfx}(device float* out, device const float* x, {xd_arg}devic
                 )
             )
         src += f"""kernel void uvu_adj_x{sfx}(device float* xbar, device const float* obar, device const float* y, {yd_arg}
-    device const float* w, {wd_arg}device const int* dst, device const int* perm, device const int* offs,
+    {w_arg}, {wd_arg}device const int* dst, device const int* perm, device const int* offs,
     uint3 pos [[thread_position_in_grid]]) {{
   const int u = pos.x, n = pos.y, g = pos.z;
   device float* p = xbar + n * {nx};
@@ -632,22 +666,32 @@ kernel void uvu_fwd{sfx}(device float* out, device const float* x, {xd_arg}devic
                 if at:
                     line += f' acc += {" + ".join(at)};'
                 body.append(line + ' }')
-            body.append(f'wb[{P["w"]} + u] = acc; }}')
+            body.append(
+                'rac = fma(acc, rt_dcubic(c, te), rac); }'
+                if table
+                else f'wb[{P["w"]} + u] = acc; }}'
+            )
         bv = [f'b{j}' if j in uy else '0.0f' for j in range(ny)]
         if simd:
-            store = ' '.join(
-                f'const float s{j} = simd_sum({bv[j]});' for j in range(ny)
-            ) + (
-                ' if (lane == 0) { '
+            store = (
+                ' '.join(f'const float s{j} = simd_sum({bv[j]});' for j in range(ny))
+                + (' const float sr = simd_sum(rac);' if table else '')
+                + ' if (lane == 0) { '
                 + ' '.join(f'yb[{j}] = s{j};' for j in range(ny))
+                + (' rt[0] = sr;' if table else '')
                 + ' }'
             )
         else:
-            store = ' '.join(f'yb[{j}] = {bv[j]};' for j in range(ny))
+            store = ' '.join(f'yb[{j}] = {bv[j]};' for j in range(ny)) + (
+                ' rt[0] = rac;' if table else ''
+            )
+        inits = ' '.join(f'float b{j} = 0.0f;' for j in uy) + (
+            ' float rac = 0.0f;' if table else ''
+        )
         cases.append(
             (
                 gi,
-                f"""      {' '.join(f'float b{j} = 0.0f;' for j in uy)}
+                f"""      {inits}
       {yload(uy)}
       {xload(ux)}
       {loads('o', 'ob', uo, all_o)}
@@ -659,20 +703,32 @@ kernel void uvu_fwd{sfx}(device float* out, device const float* x, {xd_arg}devic
             (
                 gi,
                 '      '
-                + ' '.join(
-                    f'{guard(paths[i])}wb[{paths[i]["w"]} + u] = 0.0f;' for i in G
+                + (
+                    ''
+                    if table
+                    else ' '.join(
+                        f'{guard(paths[i])}wb[{paths[i]["w"]} + u] = 0.0f;'
+                        for i in G
+                    )
                 ),
             )
         )
     lane = ', uint lane [[thread_index_in_simdgroup]]' if simd else ''
-    zero = (
-        'if (lane == 0) ' if simd else ''
-    ) + f'for (int j = 0; j < {ny}; ++j) yb[j] = 0.0f;'
-    src += f"""kernel void uvu_adj_yw{sfx}(device float* ytmp, device float* wbar, device const float* obar,
-    device const float* x, {xd_arg}device const float* y, {yd_arg}device const float* w, {wd_arg}
+    zero = ('if (lane == 0) ' if simd else '') + (
+        f'{{ for (int j = 0; j < {ny}; ++j) yb[j] = 0.0f; rt[0] = 0.0f; }}'
+        if table
+        else f'for (int j = 0; j < {ny}; ++j) yb[j] = 0.0f;'
+    )
+    wb_line = (
+        f'device float* rt = rtmp + ({row});'
+        if table
+        else f'device float* wb = wbar + e * {nw};'
+    )
+    src += f"""kernel void uvu_adj_yw{sfx}(device float* ytmp, device float* {'rtmp' if table else 'wbar'}, device const float* obar,
+    device const float* x, {xd_arg}device const float* y, {yd_arg}{w_arg}, {wd_arg}
     device const int* src, device const int* dst, constant int& nreal, uint3 pos [[thread_position_in_grid]]{lane}) {{
   const int u = pos.x, e = pos.y, g = pos.z;
-  device float* wb = wbar + e * {nw};
+  {wb_line}
   device float* yb = ytmp + ({row}) * {ny};
   if (e >= nreal) {{   // pad edge
     switch (g) {{
@@ -739,6 +795,8 @@ class FusedTP:
             for hw in (False, True)
             if hx or hy or hw
         }
+        # radial-table kernels (eval, first order), compiled on first use
+        self.src_tab = generate_msl(tp, spec=spec, layout=L, table=True)
 
 
 class EdgePlan:
@@ -1120,6 +1178,157 @@ class FusedUvu(_UvuFwd):
         # caller's graph, and higher derivatives through it would be lost; the
         # launches make their own contiguous copies.
         return _UvuFwd.forward(ctx, x, y, w, K, plan.__dict__.copy())
+
+
+# ---- uvu convolution with the weights read from a radial table (eval) -------------
+
+
+def _tab_fwd(x, y, tab, kk, tt, K: FusedTP, p: Dict):
+    out = x.new_empty((p['num_nodes'], K.nout))
+    if p['num_nodes'] > 0:
+        _lib(K.src_tab).uvu_fwd(
+            out, x.contiguous(), y.contiguous(), tab, kk, tt,
+            p['src'], p['dperm'], p['doffs'], threads=(K.mul, p['num_nodes'], K.ngf),
+        )
+    return out
+
+
+def _tab_adj_x(obar, y, tab, kk, tt, K: FusedTP, p: Dict):
+    xbar = obar.new_empty((p['num_nodes'], K.nx))
+    if p['num_nodes'] > 0:
+        _lib(K.src_tab).uvu_adj_x(
+            xbar, obar.contiguous(), y.contiguous(), tab, kk, tt,
+            p['dst'], p['sperm'], p['soffs'], threads=(K.mul, p['num_nodes'], K.ngx),
+        )
+    return xbar
+
+
+# temporaries of one launch of the radial-table y/w kernel
+TABLE_YW_BYTES = 256 * 2**20
+TABLE_YW_MIN_EDGES = 8192
+
+
+def table_yw_chunk(K: FusedTP) -> int:
+    """Edges per launch of the radial-table y/w kernel: its temporaries (yrows x (ny
+    + 1) floats per edge) stay within TABLE_YW_BYTES, as the chunked radial
+    weights (sevenn/mps/chunked.py) bound theirs; at least TABLE_YW_MIN_EDGES."""
+    per_edge = 4 * K.yrows * (K.ny + 1)
+    return max(TABLE_YW_MIN_EDGES, TABLE_YW_BYTES // per_edge)
+
+
+def _tab_adj_yr(obar, x, y, tab, kk, tt, inv_h: float, K: FusedTP, p: Dict):
+    """(ybar, rbar): the y gradient, and dE/dr = 1/h sum_w dE/dw dw/dt per edge. The
+    kernel runs over chunks of edges (table_yw_chunk), so that its temporaries do not
+    grow with the graph."""
+    E, nreal = p['num_edges'], p['num_real']
+    ybar, rbar = y.new_empty(y.shape), y.new_empty((E,))
+    if E == 0:
+        return ybar, rbar
+    lib = _lib(K.src_tab)
+    obar, x, y = obar.contiguous(), x.contiguous(), y.contiguous()
+    kw = dict(group_size=yw_group_size(K.mul)) if K.simd else {}
+    chunk = table_yw_chunk(K)
+    for a in range(0, E, chunk):
+        b = min(E, a + chunk)
+        n = b - a
+        yb = ybar[a:b] if a == 0 and b == E else y.new_empty((n, K.ny))
+        ytmp = yb if K.yrows == 1 else y.new_empty((n * K.yrows, K.ny))
+        rtmp = y.new_empty((n * K.yrows,))
+        # per-edge inputs of the chunk as their own buffers (index 0 = edge a)
+        lib.uvu_adj_yw(
+            ytmp, rtmp, obar, x, y[a:b].contiguous(), tab,
+            kk[a:b].contiguous(), tt[a:b].contiguous(),
+            p['src'][a:b].contiguous(), p['dst'][a:b].contiguous(),
+            max(0, min(n, nreal - a)),
+            threads=(K.mul, n, K.ngy), **kw,
+        )
+        if K.yrows > 1:
+            lib.uvu_sum_y(yb, ytmp, threads=(K.ny, n))
+        if yb.data_ptr() != ybar.data_ptr():
+            ybar[a:b] = yb
+        torch.mul(rtmp.view(n, K.yrows).sum(1), inv_h, out=rbar[a:b])
+    return ybar, rbar
+
+
+class TableUvu(torch.autograd.Function):
+    """x (N, nx), y (E, ny), r (E,) -> (N, nout) with the weights of edge e
+    interpolated in the kernels from tab (K - 1, nw, 4) at knot interval kk[e] and
+    t = tt[e], with knot spacing 1/inv_h. Eval only: first derivatives to x, y and
+    r; no gradient to the table. kk, tt: see table_coords."""
+
+    @staticmethod
+    def forward(ctx, x, y, r, tab, kk, tt, inv_h: float, K: FusedTP, plan: EdgePlan):
+        # 32-bit indices: per-edge inputs, node features, the table, and the y/w
+        # temporaries of one chunk of edges
+        _check_int32(
+            'convolution kernel (radial table)',
+            plan.num_edges * K.ny,
+            plan.num_nodes * max(K.nx, K.nout),
+            tab.numel(),
+            min(plan.num_edges, table_yw_chunk(K)) * K.yrows * K.ny,
+        )
+        _check_inputs(
+            'uvu kernel (radial table)',
+            (x, (plan.num_nodes, K.nx)),
+            (y, (plan.num_edges, K.ny)),
+            (tab, (tab.shape[0], K.nw, 4)),
+            (tt, (plan.num_edges,)),
+        )
+        if (
+            kk.dtype != torch.int32
+            or tuple(kk.shape) != (plan.num_edges,)
+            or not kk.is_contiguous()
+        ):
+            raise ValueError(
+                'uvu kernel (radial table): expected contiguous int32 knot '
+                f'intervals of shape '
+                f'{(plan.num_edges,)}, got {kk.dtype} of shape {tuple(kk.shape)}'
+            )
+        if tab.shape[0] < 1 or not (tab.is_contiguous() and tt.is_contiguous()):
+            raise ValueError(
+                'uvu kernel (radial table): expected a non-empty contiguous table '
+                'and contiguous t'
+            )
+        # kk values are trusted (no GPU sync per call): table_coords keeps them in
+        # range
+        p = {k: v for k, v in plan.__dict__.items() if k != '_table_coords'}
+        ctx.save_for_backward(x, y, tab, kk, tt)
+        ctx.K, ctx.p, ctx.inv_h = K, p, inv_h
+        return _tab_fwd(x, y, tab, kk, tt, K, p)
+
+    @staticmethod
+    def backward(ctx, obar):
+        if torch.is_grad_enabled():
+            raise RuntimeError(
+                'radial-table convolution kernels have first derivatives only '
+                '(create_graph): use the exact radial networks, '
+                'SevenNetCalculator(..., radial_table=False) or '
+                'SEVENN_MPS_RADIAL_TABLE=off'
+            )
+        x, y, tab, kk, tt = ctx.saved_tensors
+        K, p = ctx.K, ctx.p
+        n = ctx.needs_input_grad
+        xbar = _tab_adj_x(obar, y, tab, kk, tt, K, p) if n[0] else None
+        ybar = rbar = None
+        if n[1] or n[2]:
+            ybar, rbar = _tab_adj_yr(obar, x, y, tab, kk, tt, ctx.inv_h, K, p)
+        return xbar, ybar, rbar, None, None, None, None, None, None
+
+
+def table_coords(r: torch.Tensor, r0: float, inv_h: float, intervals: int):
+    """Knot interval (int32) and t per edge for a uniform table, as upstream's
+    RadialTable: u = (r - r0) / h, k = floor(u) clamped to [0, intervals - 1], t = u
+    - k (r below r0 extrapolates the first cubic). Float32 on the GPU."""
+    r = r.detach()
+    u = (r - r0) * inv_h
+    # NaN or infinite r: an interval in range (the kernels read the table without
+    # bounds checks); t stays NaN or infinite, so the result does too
+    if intervals < 1:
+        raise ValueError('a radial table needs at least one knot interval')
+    k = u.floor().nan_to_num_(0.0).clamp_(0, intervals - 1)
+    # again in integer space: above 2**24 intervals float32 rounds intervals - 1 up
+    kk = k.to(torch.int32).clamp_(0, intervals - 1).contiguous()
+    return kk, (u - k).contiguous()
 
 
 # ---- node level: a linear map with a block-sparse matrix, optionally one matrix per

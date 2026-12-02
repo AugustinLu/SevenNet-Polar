@@ -62,7 +62,7 @@ def test_radial_table_refused():
         tabulate_radial(model)
 
 
-# SevenNet-Polar: the calculator does not tabulate by default yet (opt-in on the Apple GPU)
+# SevenNet-Polar: the calculator tabulates by default on the Apple GPU only
 @pytest.mark.skip(reason='upstream calculator default (radial_table on) not adopted')
 @pytest.mark.parametrize('device', sorted({device for device, _ in CASES}))
 def test_ase_defaults_to_radial_table_without_tp_acceleration(device):

@@ -220,6 +220,7 @@ def _pad_hook(model, args):
 def _unpad_hook(model, args, out):
     st = model.__dict__['_mps']
     st.plan.expect_padded = None
+    st.plan.__dict__.pop('_table_coords', None)  # the knot coordinates of this call
     n_real, st.n_real, st.padded_idx = st.n_real, None, None
     if n_real is not None:
         unpad(out, n_real)

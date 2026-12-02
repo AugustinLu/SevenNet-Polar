@@ -24,6 +24,7 @@ param.data are not noticed, move the model to the CPU and back after those.
 import copy
 import os
 import warnings
+import weakref
 from typing import Dict, List, Set
 
 import numpy as np
@@ -33,6 +34,7 @@ from e3nn.o3 import FullyConnectedTensorProduct, Linear, TensorProduct
 
 from sevenn.nn.convolution import IrrepsConvolution
 from sevenn.nn.node_embedding import OnehotEmbedding
+from sevenn.nn.radial_table import RadialTable
 from sevenn.nn.self_connection import SelfConnectionIntro
 
 from . import _policy
@@ -44,6 +46,8 @@ from .kernels import (
     FusedUvu,
     GateApply,
     GateTables,
+    TableUvu,
+    table_coords,
 )
 from .radial import FusedRadial
 
@@ -543,6 +547,36 @@ class FusedSelfConnection(_DerivedTables, FullyConnectedTensorProduct):
         return CsrApply.apply(x, self._map, y.argmax(dim=1).to(torch.int32))
 
 
+def _table_rows(table: RadialTable) -> torch.Tensor:
+    """upstream RadialTable coefficients (K - 1, 4, nw) in the layout of the kernels,
+    (K - 1, nw, 4): one float4 per weight and knot interval (as upstream's fused
+    CUDA kernels). Cached until the coefficient tensor is replaced or changed in
+    place (the cache holds the tensor itself, so its identity cannot be reused);
+    disable() drops it. Writes through coef.data are not seen."""
+    coef = table.coef
+    cached = table.__dict__.get('_mps_rows')
+    if cached is None or cached[0] is not coef or cached[1] != coef._version:
+        rows = coef.detach().transpose(1, 2).contiguous().float()
+        table.__dict__['_mps_rows'] = cached = (coef, coef._version, rows)
+    return cached[2]
+
+
+def _table_conv(x, y, r, table: RadialTable, K, plan):
+    """The fused convolution with its weights interpolated from upstream's radial
+    table inside the kernels (eval): no per-edge weights, no radial network. The
+    knot interval and t of each edge are shared by the convolutions of a call
+    through the model's edge plan (one per model, no process-wide state). The plan
+    keeps a weak reference to r, so it holds no autograd graph and the model stays
+    deep-copyable."""
+    tab = _table_rows(table)
+    key = (float(table.r0), float(table.inv_h), tab.shape[0])
+    c = plan.__dict__.get('_table_coords')
+    if not (c is not None and c[0]() is r and c[1] == r._version and c[2] == key):
+        c = (weakref.ref(r), r._version, key, *table_coords(r, *key))
+        plan.__dict__['_table_coords'] = c
+    return TableUvu.apply(x, y, r, tab, c[3], c[4], key[1], K, plan)
+
+
 class FusedConvolution(IrrepsConvolution):
     def forward(self, data):
         x = data[self.key_x]
@@ -558,9 +592,17 @@ class FusedConvolution(IrrepsConvolution):
         ):
             return IrrepsConvolution.forward(self, data)
         plan = self._plan.get(data[self.key_edge_idx], x.shape[0])
-        weight = self.weight_nn(data[self.key_weight_input])
-        x = FusedUvu.apply(x, y, weight, self._kernels, plan)
-        data[self.key_x] = x.div(self.denominator)
+        if not self.training and isinstance(self.weight_nn, RadialTable):
+            x = _table_conv(
+                x, y, data[self.key_weight_input], self.weight_nn, self._kernels,
+                plan,
+            )
+        else:
+            weight = self.weight_nn(data[self.key_weight_input])
+            x = FusedUvu.apply(x, y, weight, self._kernels, plan)
+        if not getattr(self, 'denominator_folded', False):
+            x = x.div(self.denominator)
+        data[self.key_x] = x
         return data
 
 
@@ -786,6 +828,24 @@ def enable(model, parts='all') -> Dict[str, int]:
             except (NotImplementedError, ValueError) as e:
                 warnings.warn(f'gate keeps the e3nn code on the GPU: {e}')
                 report['gate_e3nn'] += 1
+    # radial tables (upstream RadialTable, made by tabulate_radial) are read inside
+    # the kernels in eval mode: sevenn/mps/table.py
+    n_table = sum(
+        isinstance(m, FusedConvolution) and isinstance(m.weight_nn, RadialTable)
+        for m in model.modules()
+    )
+    if n_table:
+        report['conv_radial_table'] = n_table
+        if os.environ.get('SEVENN_MPS_RADIAL_CHUNK', '').strip().lower() not in (
+            '',
+            '0',
+            'off',
+        ):
+            warnings.warn(
+                f'SEVENN_MPS_RADIAL_CHUNK does not apply to the {n_table} '
+                'convolutions with radial tables (no per-edge weights to chunk); '
+                'radial_table=False keeps the exact networks and chunking'
+            )
     # opt-in (SEVENN_MPS_RADIAL_CHUNK): chunked radial weights, sevenn/mps/chunked.py
     if (
         report['conv_fused']
@@ -821,7 +881,12 @@ def _drop(m, *names) -> None:
 
 
 def disable(model) -> None:
+    plan = model.__dict__.get('_mps_plan')
+    if plan is not None:
+        plan.__dict__.pop('_table_coords', None)
     for m in model.modules():
+        if isinstance(m, RadialTable):
+            m.__dict__.pop('_mps_rows', None)
         if isinstance(m, FusedConvolution):
             m.__class__ = IrrepsConvolution
             del m._kernels, m._plan
