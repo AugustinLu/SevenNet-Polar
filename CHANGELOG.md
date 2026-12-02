@@ -3,15 +3,18 @@ All notable changes to this project will be documented in this file.
 
 ## [SevenNet-Polar 0.3.4] - 2026-12-01
 Faster Apple GPU kernels, and larger systems on the Apple GPU as an option. Results agree with
-e3nn to float32 rounding; the CUDA, FlashTP and NVIDIA LAMMPS paths are not modified. Measured
-on an M5 Pro (PyTorch 2.14.1, ZrO2, SevenNet-PM-S, 7net-0 and 7net-omni) against 0.3.3: the ASE
-step (energy, forces, stress) is 1.3-1.9x faster at 96-768 atoms (1.7-1.9x at 768; SevenNet-PM-M,
-measured for the user guide: 2.1x at 96 atoms, 2.5x at 768); a training
-step on 4 x 96 atoms 1.5x faster, with about 20% less memory kept for the backward pass; the
-largest single-structure training batch grows from 1,500 to 2,592 atoms (SevenNet-PM-S) and from
-2,592 to 4,116 (7net-0). Within a 24 GB limit on process memory the largest force call grows from
-6,144 to 8,748 atoms for 7net-0 (SevenNet-PM-S 4,116 and 7net-omni 768 unchanged), and with
-`SEVENN_MPS_RADIAL_CHUNK=auto` to 20,736 (SevenNet-PM-S), 26,364 (7net-0) and 2,592 (7net-omni).
+e3nn to float32 rounding; the CUDA, FlashTP and NVIDIA LAMMPS paths are not modified.
+
+On an M5 Pro (PyTorch 2.14.1, ZrO2, 24 GB limit on process memory), against 0.3.3:
+- ASE step (energy, forces, stress), the user guide's table (five models): 1.2-2.1x faster at 96
+  atoms and 1.6-2.5x at 768 (the most for SevenNet-PM-M), 1.7-2.1x at 1,500.
+- Training, from a version benchmark of 27-28 Nov (SevenNet-PM-S and 7net-0): a step on 4 x 96
+  atoms 1.5x faster with about 20% less memory kept for the backward pass; the largest
+  single-structure batch grows from 1,500 to 2,592 atoms (SevenNet-PM-S) and from 2,592 to 4,116
+  (7net-0).
+- Largest force call: 7net-0 from 6,144 to 8,748 atoms (the other models unchanged); with
+  `SEVENN_MPS_RADIAL_CHUNK=auto`, 20,736 (SevenNet-PM-S), 26,364 (7net-0), 12,000 (7net-l3i5),
+  2,592 (7net-omni) and 1,500 (SevenNet-PM-M). One run per size; see the user guide.
 
 ### Added
 - **Faster convolution kernels on the Apple GPU.** Three techniques described for LunaTP (Y. Zhou
@@ -57,16 +60,16 @@ largest single-structure training batch grows from 1,500 to 2,592 atoms (SevenNe
 ### Fixed
 - **Errors inside the logger on ranks other than 0** were suppressed (`Logger.__exit__` returned
   a true value); they now propagate.
-- **Dielectric head without Born charges.** A model trained with `is_train_dielectric` but not
-  `is_train_bec` kept only scalars in its last layer, so the anisotropic part of the predicted
-  dielectric tensor had no input and was always zero. The last layer now keeps the l <= 2 even
-  features for the dielectric head. Checkpoints written before keep their layout (model key
-  `_dielectric_l2`, false when a checkpoint lacks it), so they load as before and still predict an
-  isotropic tensor: retrain them to get the anisotropic part.
-- **Second-derivative errors** of the eval-mode linear and gate kernels and of the chunked radial
-  weights now point to train mode (`model.train()`), the only mode in which the force head keeps a
-  graph to differentiate. They suggested `SEVENN_DISABLE_MPS=1` or unsetting the chunk variable,
-  which give no second derivatives in eval mode.
+- **Continued training, fine-tuning and appended modalities keep the checkpoint's layout.**
+  `sevenn train` with `continue` (and `sevenn cp --append_modal_yaml`) built the new model from the
+  input file's keys, so a dielectric-only checkpoint written before `_dielectric_l2` existed could
+  not load its weights (a size mismatch). The layout keys (`_dielectric_l2`, `_normalize_sph`) now
+  follow the checkpoint; a dielectric head added to a checkpoint that had none keeps its
+  scalar-only last layer, and the log says that the head then predicts an isotropic tensor. A model
+  built from a config without `_dielectric_l2` now records the key, so its checkpoint reloads.
+- The dielectric-head fix and the corrected second-derivative error of the linear and gate kernels
+  are listed under 0.3.3 (fixed after its release); the chunked radial weights' error, new here,
+  likewise points to train mode.
 
 ## [SevenNet-Polar 0.3.3] - 2026-11-27
 The Apple GPU code reorganized as upstream SevenNet asked for it (one subpackage, one entry point,

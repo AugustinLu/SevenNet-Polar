@@ -13,13 +13,12 @@ instead: h (E x 64, the last hidden layer) is kept and w_c = h_c W. Radial netwo
 the whole-network path does not know use that mode.
 
 M5 Pro, force calls (energy, forces, stress) with chunks of 32,769 edges, against the
-usual path: peak memory allocated 74-87% lower and peak GPU pool 48-81% lower
+usual path: peak memory allocated 74-87% lower and peak GPU pool 48-80% lower
 (SevenNet-PM-S 4,116 atoms, SevenNet-PM-M 1,500, 7net-0 8,748, 7net-l3i5 4,116,
 7net-omni 1,500); against the last-layer mode 12-65% less allocated, the same time.
 Forces equal to 1.4e-6 to 7.4e-6 eV/A. 7-46% more time per call while memory is
 plentiful (most for 7net-0), faster once the unchunked call presses against memory
-(SevenNet-PM-M at 2,592 atoms: 614 against 907 ms). The largest SevenNet-PM-M force
-call within 20 GB goes from about 2,200 atoms to more than 4,000.
+(SevenNet-PM-M at 2,592 atoms: 614 against 907 ms).
 
 The same scheme for SevenNet on NVIDIA GPUs (FlashTP-based kernels, training
 included) is LeChunk: https://github.com/AugustinLu/lechunk,

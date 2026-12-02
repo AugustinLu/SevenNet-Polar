@@ -51,9 +51,10 @@ stop with an error that names `SEVENN_DISABLE_MPS=1`.
 
 Training: in `model.train()` the convolutions keep running the fused kernels. The product is linear in each of its inputs, so
 each derivative of the backward pass is one of the same three kernels with an input swapped; written as autograd functions that
-call each other, they give derivatives to any order and keep only their inputs, as FlashTP does on NVIDIA. Linear and
-self-connection layers rebuild their matrix from the live weights at each call and run one matrix product, and the gate is a
-few elementwise operations, so autograd differentiates them to any order too. Their tables are built at the first call in
+call each other, they give derivatives to any order and keep only their inputs, as FlashTP does on NVIDIA. In force training the
+backward of the backward runs as fused kernels, one per output (since 0.3.4). Linear and self-connection layers rebuild their
+matrix from the live weights at each call and run one matrix product (above 2 M matrix entries they keep e3nn's block products),
+and the gate is a few elementwise operations, so autograd differentiates them to any order too. Their tables are built at the first call in
 train mode (16 s and 4 GB in all for 7net-omni at 96 atoms, measured with 0.3). `Trainer` on `device='mps'` switches this on;
 `SEVENN_DISABLE_MPS=1` keeps e3nn.
 
@@ -66,7 +67,8 @@ train mode (16 s and 4 GB in all for 7net-omni at 96 atoms, measured with 0.3). 
 
 PyTorch 2.14.1, M5 Pro, plugged in; one repeated batch of rattled ZrO2 cells (Adam with learning rate 0, so
 the inputs stay fixed), median of six steps after three. Fused: SevenNet-Polar 0.3.4, mean of two runs; e3nn: the
-reference code through `SEVENN_DISABLE_MPS=1`, unchanged since 0.3.3 and measured with it. Gradients equal to e3nn within 1.4e-6 relative, forces within 7.2e-6 eV/Å. Without a cap on
+reference code through `SEVENN_DISABLE_MPS=1`, unchanged since 0.3.3 and measured with it. Gradients equal to e3nn within 1.4e-6 relative, forces within 7.2e-6 eV/Å
+(measured with 0.3.3; the 0.3.4 kernels are checked against e3nn by the unit tests). Without a cap on
 the MPS allocator, the e3nn run of SevenNet-PM-S passed 20 GB of process footprint, the limit of these runs; it was
 measured with `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.3`. Through `Trainer`, a 7net-0 fine-tune epoch of 8 structures took 0.24 s
 against 2.9 s (measured with 0.3).

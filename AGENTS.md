@@ -63,7 +63,7 @@ The path printed must be this checkout. Run the check from outside the checkout:
   GPU, for cross-checks; with `device='auto'` it selects the CPU instead. `PYTORCH_ENABLE_MPS_FALLBACK=1` lets
   PyTorch run operations on the CPU silently; leave it unset when measuring speed.
 - `SEVENN_MPS_RADIAL_CHUNK=on` or `=auto` (eval mode only) trades speed for memory in large systems. A number
-  is a chunk size in edges, so `=1` is not "on". Documented in `CHANGELOG.md` and `sevenn/mps/chunked.py`.
+  is a chunk size in edges, so `=1` is not "on". See `docs/source/user_guide/mps.md`.
 - GPU memory on a Mac is the system's memory: a large system can make the whole machine swap. Grow sizes step
   by step, and cap PyTorch with `PYTORCH_MPS_HIGH_WATERMARK_RATIO` (with a low watermark below it), set before
   importing torch and never 0: see `examples/apple_gpu/_common.py`.

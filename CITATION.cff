@@ -1,10 +1,10 @@
 cff-version: 1.2.0
-message: "If you use SevenNet-Polar, please cite the preprint below. If you use the Apple GPU kernels, please also cite this version of the software."
+message: "If you use SevenNet-Polar, please cite the preprint below. If you use the Apple GPU kernels, please also cite the software (the DOI below covers all versions)."
 title: "SevenNet-Polar"
 type: software
 version: "0.3.4"
 date-released: "2026-12-01"
-doi: 10.5281/zenodo.24106383
+doi: 10.5281/zenodo.21334101
 identifiers:
   - type: doi
     value: 10.5281/zenodo.24106383
