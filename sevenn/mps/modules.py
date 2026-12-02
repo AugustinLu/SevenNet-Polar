@@ -22,6 +22,7 @@ param.data are not noticed, move the model to the CPU and back after those.
 """
 
 import copy
+import os
 import warnings
 from typing import Dict, List, Set
 
@@ -785,6 +786,16 @@ def enable(model, parts='all') -> Dict[str, int]:
             except (NotImplementedError, ValueError) as e:
                 warnings.warn(f'gate keeps the e3nn code on the GPU: {e}')
                 report['gate_e3nn'] += 1
+    # opt-in (SEVENN_MPS_RADIAL_CHUNK): chunked radial weights, sevenn/mps/chunked.py
+    if (
+        report['conv_fused']
+        and os.environ.get('SEVENN_MPS_RADIAL_CHUNK', '').strip()
+    ):
+        from . import chunked
+
+        chunk = chunked.chunk_from_env()
+        if chunk:
+            report['conv_radial_chunked'] = chunked.chunk_convolutions(model, chunk)
     return report
 
 
