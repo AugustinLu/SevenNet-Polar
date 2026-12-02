@@ -203,8 +203,8 @@ def test_table_switch_from_the_environment(value, out, monkeypatch):
 @needs_mps
 def test_tables_are_the_default_for_checkpoints_on_the_apple_gpu(monkeypatch):
     """As upstream's calculator: a checkpoint by name or path is tabulated by default
-    (here on the Apple GPU with the fused kernels, 512 knots moved to r_on: 511
-    for 7net-0); radial_table=False, SEVENN_MPS_RADIAL_TABLE=off and
+    (here on the Apple GPU with the fused kernels, a 0.01 A step: 501 knots for
+    7net-0); radial_table=False, SEVENN_MPS_RADIAL_TABLE=off and
     SEVENN_DISABLE_MPS=1 keep the exact radial networks."""
     from sevenn.calculator import SevenNetCalculator
     from sevenn.nn.radial_table import RadialTable
@@ -220,7 +220,7 @@ def test_tables_are_the_default_for_checkpoints_on_the_apple_gpu(monkeypatch):
     monkeypatch.delenv('SEVENN_DISABLE_MPS', raising=False)
     monkeypatch.delenv('SEVENN_MPS_RADIAL_CHUNK', raising=False)
     calc = SevenNetCalculator('7net-0', device='mps')
-    assert calc.radial_knots == 511 and tables(calc) == {510}
+    assert calc.radial_knots == 501 and tables(calc) == {500}
     assert mps.report(calc.model)['conv_radial_table'] == 5
     assert not tables(SevenNetCalculator('7net-0', device='mps', radial_table=False))
     monkeypatch.setenv('SEVENN_DISABLE_MPS', '1')
@@ -240,16 +240,19 @@ def test_unknown_table_setting_is_an_error(value, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    'r_on, cutoff, knots, out',
+    'r_on, cutoff, r_min, out',
     [
-        (4.5, 5.0, 512, 511),
-        (5.5, 6.0, 512, 517),
-        (None, 6.0, 512, 512),
-        (4.5, 5.0, 2048, 2051),
-        (5.5, 6.0, 1024, 1021),
+        (4.5, 5.0, 0.0, 501),  # 7net-0
+        (5.5, 6.0, 0.0, 601),  # 7net-omni
+        (None, 6.0, 0.0, 601),  # SevenNet-PM-S, PM-M
+        (3.5, 4.0, 0.0, 401),
+        (4.5, 5.0, 0.5, 451),
+        (None, 4.123, 0.0, 414),  # not a multiple of the step: one interval more
     ],
 )
-def test_default_knots_put_r_on_on_a_knot(r_on, cutoff, knots, out):
+def test_default_knots_follow_a_0_01_angstrom_step(r_on, cutoff, r_min, out):
+    import warnings
+
     from sevenn.mps import table as mps_table
 
     cut = SimpleNamespace(r_on=r_on) if r_on is not None else SimpleNamespace()
@@ -257,9 +260,13 @@ def test_default_knots_put_r_on_on_a_knot(r_on, cutoff, knots, out):
         _modules={'edge_embedding': SimpleNamespace(cutoff_function=cut)},
         cutoff=cutoff,
     )
-    assert mps_table.aligned_knots(model, knots, 0.0) == out
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert mps_table.step_knots(model, r_min) == out
+        assert mps_table.default_knots(model, 'mps', r_min) == out
+    assert (cutoff - r_min) / (out - 1) <= 0.01 + 1e-12
     if r_on is not None:  # r_on is a knot of the uniform grid
-        n = (out - 1) * r_on / cutoff
+        n = (out - 1) * (r_on - r_min) / (cutoff - r_min)
         assert abs(n - round(n)) < 1e-9
 
 
@@ -445,7 +452,7 @@ def test_unalignable_r_on_warns():
         _modules={'edge_embedding': SimpleNamespace(cutoff_function=cut)}, cutoff=5.0
     )
     with pytest.warns(UserWarning, match='not on a knot'):
-        assert mps_table.aligned_knots(model, 512, 0.0) == 512
+        assert mps_table.step_knots(model, 0.0) == 501
 
 
 @needs_mps
@@ -536,8 +543,8 @@ def test_table_kernels_with_simd_layouts(channel, lmax):
 
 @needs_mps
 def test_xplor_model_with_tables_in_the_kernels_matches_the_exact_model():
-    """An XPLOR cutoff (as 7net-0, 7net-omni) with the default aligned knots, through
-    the calculator."""
+    """An XPLOR cutoff (as 7net-0, 7net-omni) with the default knots (r_on on a
+    knot), through the calculator."""
     from ase.build import bulk
 
     from sevenn.calculator import SevenNetCalculator
@@ -565,9 +572,7 @@ def test_xplor_model_with_tables_in_the_kernels_matches_the_exact_model():
             )
         )
     (_, exact), (calc, table) = out
-    assert (
-        calc.radial_knots == 513
-    )  # 512 moved so that r_on = 3.5 of [0, 4] is a knot
+    assert calc.radial_knots == 401  # 0.01 A on [0, 4]: r_on = 3.5 is a knot
     assert mps.report(calc.model)['conv_radial_table'] == 3
     _close(exact, table, rel=1e-4)
 
@@ -616,7 +621,7 @@ def test_default_tables_only_where_the_kernels_run(monkeypatch):
         mps.report(calc.model)['conv_radial_table'] == 4
         and mps.report(calc.model)['conv_e3nn'] == 1
     )
-    assert calc.radial_knots == 511
+    assert calc.radial_knots == 501
     monkeypatch.setattr(mps_opt, 'FusedTP', real)
     monkeypatch.delattr(torch.mps, 'compile_shader')
     with pytest.warns(UserWarning, match='reference e3nn code'):
@@ -642,7 +647,7 @@ def test_tables_and_chunking_go_together(monkeypatch):
         tab = SevenNetCalculator('7net-0', device='mps')
     assert not any('SEVENN_MPS_RADIAL_CHUNK' in str(x.message) for x in w)
     rep = mps.report(tab.model)
-    assert tab.radial_knots == 511 and rep['conv_radial_table'] == 5
+    assert tab.radial_knots == 501 and rep['conv_radial_table'] == 5
     assert rep.get('conv_radial_chunked', 0) == 0
     assert all(
         isinstance(tab.model._modules[f'{i}_convolution'].weight_nn, RadialTable)
@@ -797,7 +802,7 @@ def test_chunk_values_that_mean_off_keep_the_default_tables(
         warnings.simplefilter('always')
         calc = SevenNetCalculator('7net-0', device='mps')
     chunk_warned = any('SEVENN_MPS_RADIAL_CHUNK' in str(x.message) for x in w)
-    assert (calc.radial_knots == 511) == tables and not chunk_warned
+    assert (calc.radial_knots == 501) == tables and not chunk_warned
     assert ('conv_radial_table' in mps.report(calc.model)) == tables
 
 
@@ -824,10 +829,10 @@ def test_default_rule_equals_the_explicit_request_and_mixed_models_compute_right
     default = SevenNetCalculator('7net-0', device='mps')
     explicit = SevenNetCalculator('7net-0', device='mps', radial_table=True)
     exact = SevenNetCalculator('7net-0', device='mps', radial_table=False)
-    td = [m for m in default.model.modules() if isinstance(m, RadialTable)]
-    te = [m for m in explicit.model.modules() if isinstance(m, RadialTable)]
-    assert len(td) == len(te) == 5
-    for a, b in zip(td, te):
+    t_default = [m for m in default.model.modules() if isinstance(m, RadialTable)]
+    t_explicit = [m for m in explicit.model.modules() if isinstance(m, RadialTable)]
+    assert len(t_default) == len(t_explicit) == 5
+    for a, b in zip(t_default, t_explicit):
         assert type(a) is RadialTableD2 and not a.training
         assert (
             torch.equal(a.coef.cpu(), b.coef.cpu())

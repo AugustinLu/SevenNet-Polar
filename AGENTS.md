@@ -51,7 +51,8 @@ The path printed must be this checkout. Run the check from outside the checkout:
 - Second derivatives (Hessians by autograd) need the model in train mode: in eval mode the force head frees
   its graph, on every device, and the calculator gives first derivatives only. Call `model.train()` and
   differentiate the predicted energy. On the Apple GPU the fused kernels of eval mode also raise an error
-  under `create_graph`.
+  under `create_graph`, and the default radial tables add up to about 1e-3 eV/Å² to a Hessian: build the
+  calculator with `radial_table=False` for Hessians (`docs/source/user_guide/mps.md`, Radial tables).
 
 ## Devices
 

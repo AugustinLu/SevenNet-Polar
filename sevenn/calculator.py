@@ -81,8 +81,8 @@ class SevenNetCalculator(Calculator):
             elsewhere. True: every convolution, on any device (a model instance is
             copied first). False: the exact radial networks.
         radial_knots: int | None, default=None
-            Number of Hermite knots. None: 512 on the Apple GPU (moved so that an
-            XPLOR cutoff's r_on is a knot), 2048 elsewhere.
+            Number of Hermite knots. None: on the Apple GPU a 0.01 A step on
+            [radial_r_min, cutoff] (601 knots for a 6 A cutoff), 2048 elsewhere.
         radial_r_min: float, default=0.0
             First Hermite knot in angstroms.
         """

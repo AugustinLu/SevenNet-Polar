@@ -433,7 +433,7 @@ def generate_msl(
         if table:
             return (
                 f'const float4 c = ce[{P["w"]} + u]; '
-                'const float wv = rt_cubic(c, te);'
+                'const float wv = rt_cubic(c, t_edge);'
             )
         return f'const float wv = we[{P["w"]} + u];' + (
             f' const float wdv = wde[{P["w"]} + u];' if hw else ''
@@ -453,7 +453,7 @@ def generate_msl(
         if table:
             lines.append(
                 f'device const float4* ce = tab + kk[e] * {nw}; '
-                'const float te = tt[e];'
+                'const float t_edge = tt[e];'
             )
         else:
             lines.append(f'device const float* we = w + e * {nw};')
@@ -667,7 +667,7 @@ using namespace metal;
                     line += f' acc += {" + ".join(at)};'
                 body.append(line + ' }')
             body.append(
-                'rac = fma(acc, rt_dcubic(c, te), rac); }'
+                'rac = fma(acc, rt_dcubic(c, t_edge), rac); }'
                 if table
                 else f'wb[{P["w"]} + u] = acc; }}'
             )

@@ -16,9 +16,13 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
   weights and no weight gradient in calculator calls, MD and LAMMPS. On by default for a
   checkpoint (name or path) on the Apple GPU; `radial_table=False` or
   `SEVENN_MPS_RADIAL_TABLE=off` keeps the exact networks, `SEVENN_MPS_RADIAL_TABLE=<knots>` sets
-  the knots. 512 knots (upstream: 2,048), moved so that an XPLOR cutoff's r_on is a knot (7net-0:
-  511, 7net-omni: 517). Eval mode and first derivatives; training keeps the exact networks.
-  M5 Pro, ZrO2, against 0.3.4: ASE step 1.2-1.5x faster (96 to 768 atoms); MD 1.4-1.5x at 768 and
+  the knots. Knots every 0.01 A from 0 to the cutoff (501 for a 5 A cutoff, 601 for 6 A;
+  upstream: 0.002 A), so an XPLOR r_on given in 0.01 A is a knot; forces, stress and Born charges
+  are as close to the float64 networks as with upstream's grid. Eval mode and first derivatives;
+  training keeps the exact networks. Hessians by autograd through the tables are within about
+  1e-3 eV/A^2 at this grid: use `radial_table=False` (or a 0.002 A grid through `radial_knots`)
+  for them. M5 Pro, ZrO2, against 0.3.4 (measured with 512 knots, 511 for 7net-0 and 517 for
+  7net-omni): ASE step 1.2-1.5x faster (96 to 768 atoms); MD 1.4-1.5x at 768 and
   2,592 atoms, with MPS memory at 768 atoms down from 2.2 to 0.2 GB; at 6,144 atoms 2.0x faster
   than 0.3.4 with chunked radial weights (SevenNet-PM-S). Largest force call within 24 GB:
   SevenNet-PM-S 49,152 atoms (0.3.4 chunked: 20,736), 7net-0 69,984 (26,364), 7net-omni 12,000

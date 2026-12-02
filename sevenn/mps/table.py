@@ -28,14 +28,18 @@ radial_r_min=...), upstream's argument names):
   precedence over its knots. LAMMPS (pair_style e3gnn on the Mac) goes through the
   calculator.
 
-Knots on the Apple GPU: 512 by default (upstream: 2,048). The kernels read the
-table rows in random order of r; such reads beat the per-edge weight array only
-while a table is a few MB, and 512 knots give forces as close to the float64
-radial network as the float32 network itself. For an XPLOR cutoff (7net-0,
-7net-omni) the second derivative of the weights jumps at r_on, so the default
-count is moved to the nearest one that puts r_on on a knot of upstream's uniform
-grid (511 for 7net-0, 517 for 7net-omni). An explicit radial_knots is used as
-given.
+Knots on the Apple GPU: a uniform grid with a 0.01 A step from radial_r_min to the
+cutoff (501 knots for a 5 A cutoff, 601 for 6 A). It is five steps of upstream's
+current grid (0.002 A from 0, MDIL-SNU/SevenNet#356; the copy of radial_table.py
+here still defaults to 2,048 knots), so with radial_r_min = 0 and a cutoff in 0.01 A
+every knot is one of upstream's, and an XPLOR r_on given in 0.01 A (7net-0,
+7net-omni) is a knot (the second derivative of the weights jumps there). The
+kernels read the table rows in random order of r; such reads beat the per-edge
+weight array only while a table is a few MB. In float32 the forces, stress and Born
+charges of this grid are as close to the float64 radial network as those of
+upstream's grid and of the float32 network itself (M5 Pro, five models). The finer
+grid matters for autograd second derivatives (Hessians), whose table error falls
+only as the square of the step. An explicit radial_knots is used as given.
 
 Scope: eval mode, first derivatives (energy, forces, stress, the Polar heads).
 Train mode and the reference e3nn code run the table's own PyTorch code
@@ -45,7 +49,7 @@ is made, from the weights at that time."""
 
 import os
 import warnings
-from fractions import Fraction
+from math import ceil
 from typing import Optional, Tuple
 
 import torch
@@ -58,7 +62,7 @@ from sevenn.nn.radial_table_d2 import (  # noqa: F401
 )
 
 ENV = 'SEVENN_MPS_RADIAL_TABLE'
-DEFAULT_MPS_KNOTS = 512
+DEFAULT_MPS_STEP = 0.01  # angstrom: five of upstream's 0.002 A steps
 
 
 def table_from_env() -> Tuple[Optional[bool], Optional[int]]:
@@ -84,28 +88,25 @@ def table_from_env() -> Tuple[Optional[bool], Optional[int]]:
     return True, n
 
 
-def aligned_knots(model, knots: int, r_min: float) -> int:
-    """knots, moved to the nearest count whose uniform grid on [r_min, cutoff] has a
-    knot at the cutoff function's r_on (XPLOR), when r_on divides the interval in
-    a simple ratio; otherwise knots unchanged."""
+def step_knots(model, r_min: float, step: float = DEFAULT_MPS_STEP) -> int:
+    """Knots of the uniform grid on [r_min, cutoff] with spacing step: a whole
+    number of steps, one interval more (spacing a little below step) when the
+    cutoff is not a multiple of step past r_min. Warns when the cutoff function's
+    r_on (XPLOR) is not on a knot."""
+    cutoff = float(model.cutoff)
+    knots = max(1, ceil(round((cutoff - r_min) / step, 9))) + 1
     cut = getattr(model._modules.get('edge_embedding'), 'cutoff_function', None)
-    r_on, cutoff = getattr(cut, 'r_on', None), float(
-        getattr(model, 'cutoff', 0.0) or 0.0
-    )
-    if r_on is None or not r_min < float(r_on) < cutoff:
-        return knots
-    ratio = (float(r_on) - r_min) / (cutoff - r_min)
-    q = Fraction(ratio).limit_denominator(64)
-    if abs(float(q) - ratio) > 1e-9:
-        warnings.warn(
-            f'radial table: r_on = {float(r_on)} of the cutoff function is not on '
-            f'a knot of the {knots}-knot grid on [{r_min}, {cutoff}] (no simple '
-            'ratio); forces may be off there (7net-0, 512 knots: 2-8e-5 eV/A), '
-            f'pass radial_knots or radial_r_min to align it'
-        )
-        return knots
-    d = q.denominator
-    return max(d, round((knots - 1) / d) * d) + 1
+    r_on = getattr(cut, 'r_on', None)
+    if r_on is not None and r_min < float(r_on) < cutoff:
+        n = (float(r_on) - r_min) * (knots - 1) / (cutoff - r_min)
+        if abs(n - round(n)) > 1e-6:
+            warnings.warn(
+                f'radial table: r_on = {float(r_on)} of the cutoff function is not '
+                f'on a knot of the {knots}-knot grid on [{r_min}, {cutoff}]; forces '
+                'may be off there (7net-0, 512 knots: 2-8e-5 eV/A), pass '
+                'radial_knots or radial_r_min to put it on one'
+            )
+    return knots
 
 
 def choose(
@@ -135,7 +136,7 @@ def choose(
 def default_knots(model, device_type: str, r_min: float) -> int:
     if device_type != 'mps':
         return DEFAULT_RADIAL_TABLE_KNOTS
-    return aligned_knots(model, DEFAULT_MPS_KNOTS, r_min)
+    return step_knots(model, r_min)
 
 
 def fused_convolution_names(model):
