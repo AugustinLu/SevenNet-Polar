@@ -92,6 +92,15 @@ averaged over two runs on the GPU (one on the CPU); MacBook Pro M5 Pro (48 GB), 
 "> 20 GB": stopped at the memory cap of the measurement; empty: not measured. Training numbers:
 `examples/apple_gpu/README.md`.
 
+## Radial tables
+
+On the Apple GPU, a calculator built from a checkpoint reads each convolution's radial network
+from a cubic table inside the fused kernels (upstream SevenNet's `sevenn/nn/radial_table.py`):
+faster calls, much less memory, and so much larger systems; forces stay within about 1e-5 eV/A
+of the exact networks. `SevenNetCalculator(..., radial_table=False)` or
+`SEVENN_MPS_RADIAL_TABLE=off` keeps the exact networks; `radial_knots` (default 512 on the Apple
+GPU) sets the table size. Tables are for inference: training keeps the exact networks.
+
 ## Limits
 
 - Eval mode: linear, self-connection and gate layers give first derivatives only, and linear and
