@@ -235,6 +235,9 @@ CUEQUIVARIANCE_CONFIG = 'cuequivariance_config'
 USE_OEQ = 'use_oeq'
 
 _NORMALIZE_SPH = '_normalize_sph'
+# last layer keeps l <= 2 even features for a dielectric head (False: scalars only,
+# as in checkpoints written before this key existed)
+_DIELECTRIC_L2 = '_dielectric_l2'
 OPTIMIZE_BY_REDUCE = 'optimize_by_reduce'
 
 # MLIAP_related
