@@ -33,9 +33,9 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
   model instance given to the calculator.
 - **Tables and chunking go together.** `SEVENN_MPS_RADIAL_CHUNK` does not turn the default
   tables off: tabulated convolutions have no per-edge weights to chunk, and chunking applies to
-  everything else, so one setting serves both: chunked exact networks in training (tables are
-  for inference), tables in calculator calls, MD and LAMMPS. `radial_table=False` or
-  `SEVENN_MPS_RADIAL_TABLE=off` gives the exact networks, chunked when the variable is set.
+  the exact networks of the other convolutions in eval mode (`radial_table=False`, a model
+  instance, a convolution whose table kernels do not compile). Training keeps the exact networks,
+  unchunked (chunking is eval mode only).
 
 ### Fixed
 - **Second derivatives of the tables.** Upstream's table code treats t as a constant in its

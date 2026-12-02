@@ -99,9 +99,9 @@ from a cubic table inside the fused kernels (upstream SevenNet's `sevenn/nn/radi
 faster calls, much less memory, and so much larger systems; forces stay within about 1e-5 eV/A
 of the exact networks. `SevenNetCalculator(..., radial_table=False)` or
 `SEVENN_MPS_RADIAL_TABLE=off` keeps the exact networks; `radial_knots` (default 512 on the Apple
-GPU) sets the table size. Tables are for inference: training keeps the exact networks, which
-`SEVENN_MPS_RADIAL_CHUNK` can chunk; the two go together, chunking applying to what is not
-tabulated.
+GPU) sets the table size. Tables are for inference: training keeps the exact networks.
+`SEVENN_MPS_RADIAL_CHUNK` (chunked radial weights, eval mode only) and the tables go together:
+chunking applies to the convolutions that are not tabulated.
 
 ## Limits
 
