@@ -368,8 +368,8 @@ class FieldCalculator(Calculator):
     model's predicted Born effective charge (BEC) tensor.
 
     Convention: ``Z*[i, a, b] = dP_a / dr_{i,b}`` -- the FIRST index is the
-    field index (the model's convention, see ``polar_output.py``, and that
-    of the DFT labels). The field force is therefore
+    field index (the order of the DFT labels: training reads them as given,
+    and ``output_to_results`` keeps it). The field force is therefore
 
         F_{i,b} = F0_{i,b} + sum_a Z*_{i,ab} E_a      (F = Z*^T E)
 
