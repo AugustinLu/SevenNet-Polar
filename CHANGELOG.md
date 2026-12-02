@@ -48,6 +48,12 @@ and memory figures will be added once measured on this release.
 ### Fixed
 - **Errors inside the logger on ranks other than 0** were suppressed (`Logger.__exit__` returned
   a true value); they now propagate.
+- **Dielectric head without Born charges.** A model trained with `is_train_dielectric` but not
+  `is_train_bec` kept only scalars in its last layer, so the anisotropic part of the predicted
+  dielectric tensor had no input and was always zero. The last layer now keeps the l <= 2 even
+  features for the dielectric head. Checkpoints written before keep their layout (model key
+  `_dielectric_l2`, false when a checkpoint lacks it), so they load as before and still predict an
+  isotropic tensor: retrain them to get the anisotropic part.
 
 ## [SevenNet-Polar 0.3.3] - 2026-11-27
 The Apple GPU code reorganized as upstream SevenNet asked for it (one subpackage, one entry point,

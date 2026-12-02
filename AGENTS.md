@@ -35,9 +35,9 @@ The path printed must be this checkout. Run the check from outside the checkout:
   row; another name with `bec_key`), field index first, as below; nothing checks the order. The dielectric
   tensor goes in `atoms.info['dielectric_tensor']`. A missing Born-charge label becomes NaN and is masked out
   of the loss, without an error.
-- Train the dielectric head together with `is_train_bec`: without it the last layer keeps only scalars
-  (`sevenn/model_build.py`), so the predicted dielectric tensor is isotropic, unless the irreps are set by
-  hand.
+- A checkpoint trained for the dielectric tensor without `is_train_bec` and written before the
+  `_dielectric_l2` model key existed predicts an isotropic tensor (its last layer kept only scalars); it loads
+  as before, and retraining gives the anisotropic part.
 - Electric field from ASE: `FieldCalculator(base_calculator, enforce_asr=True)` and `set_efield(E)` in V/Å.
   From LAMMPS: the `efield` keyword of `pair_coeff` (`README.md`). Both need a model trained with
   `is_train_bec`. `FieldCalculator` raises without Born charges, but the TorchScript LAMMPS pair styles then
