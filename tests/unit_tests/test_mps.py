@@ -14,6 +14,7 @@ import pytest
 import torch
 from ase import Atoms
 from ase.build import bulk
+from e3nn import o3
 from e3nn.nn import Gate
 from e3nn.o3 import Irreps, Linear, TensorProduct
 
@@ -321,9 +322,64 @@ def _tp_unequal():
     )
 
 
+def _tp_wide():
+    """64 and 32 channels: the SIMD sum over channels (two SIMD groups, with guarded
+    channels), and more than GROUP_LIVE accumulators."""
+    ir_x = Irreps('64x0e+32x1o+32x2e')
+    ir_y = Irreps('1x0e+1x1o+1x2e')
+    ir_mid, ins = [], []
+    for i, (m, a) in enumerate(ir_x):
+        for j, (_, b) in enumerate(ir_y):
+            for c in a * b:
+                ins.append((i, j, len(ir_mid), 'uvu', True))
+                ir_mid.append((m, c))
+    ir_mid = Irreps(ir_mid)
+    ir_sorted, p, _ = ir_mid.sort()
+    ins = sorted(((i, j, p[k], c, t) for i, j, k, c, t in ins), key=lambda z: z[2])
+    return TensorProduct(
+        ir_x, ir_y, ir_sorted, ins, shared_weights=False, internal_weights=False
+    )
+
+
+def _tp_shared_out(wide=False):
+    """A valid e3nn product whose instructions share output irreps (SevenNet's
+    builder gives each instruction its own output; others may not)."""
+    ir1 = o3.Irreps(
+        '32x0e+32x0o+32x1e+32x1o+32x2e+32x2o+32x3e+32x3o'
+        if wide
+        else '32x0e+32x1o+32x2e'
+    )
+    ir2 = o3.Irreps('1x0e+1x1o+1x2e+1x3o' if wide else '1x0e+1x1o+1x2e')
+    lmax = 5 if wide else 2
+    out, ins = [], []
+    for i, (m, a) in enumerate(ir1):
+        for j, (_, b) in enumerate(ir2):
+            for c in a * b:
+                if c.l <= lmax:
+                    if (m, c) not in out:
+                        out.append((m, c))
+                    ins.append((i, j, out.index((m, c)), 'uvu', True))
+    return TensorProduct(
+        ir1, ir2, o3.Irreps(out), ins, shared_weights=False, internal_weights=False
+    )
+
+
+def _numpy_plan(idx, num_nodes, num_real):
+    """The CSR orders as the release built them on the CPU with NumPy."""
+    out = {'src': idx[1].astype(np.int32), 'dst': idx[0].astype(np.int32)}
+    for name, key in (('d', idx[0]), ('s', idx[1])):
+        key = key[:num_real]
+        out[name + 'perm'] = np.argsort(key, kind='stable').astype(np.int32)
+        out[name + 'offs'] = np.cumsum(
+            np.bincount(key + 1, minlength=num_nodes + 1), dtype=np.int32
+        )
+    return out
+
+
 @needs_mps
-@pytest.mark.parametrize('tp_fn', [_tp, _tp_unequal])
-def test_kernels_equal_e3nn_to_third_order(tp_fn):
+@pytest.mark.parametrize('grouped', [None, True, False])
+@pytest.mark.parametrize('tp_fn', [_tp, _tp_unequal, _tp_wide])
+def test_kernels_equal_e3nn_to_third_order(tp_fn, grouped):
     from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu
 
     torch.manual_seed(0)
@@ -340,8 +396,10 @@ def test_kernels_equal_e3nn_to_third_order(tp_fn):
             0, idx[0], tp(x[idx[1]], y, w)
         )
 
+    K = FusedTP(tp, grouped=grouped)
+
     def fused(x, y, w):
-        return FusedUvu.apply(x, y, w, FusedTP(tp), EdgePlan().get(idx, N))
+        return FusedUvu.apply(x, y, w, K, EdgePlan().get(idx, N))
 
     probe = torch.randn(N, tp.irreps_out.dim, device='mps')
     got = {}
@@ -357,7 +415,7 @@ def test_kernels_equal_e3nn_to_third_order(tp_fn):
 
 
 @needs_mps
-@pytest.mark.parametrize('tp_fn', [_tp, _tp_unequal])
+@pytest.mark.parametrize('tp_fn', [_tp, _tp_unequal, _tp_wide])
 def test_kernels_mixed_derivatives_through_noncontiguous_inputs(tp_fn):
     """x, y and w as transposed views of leaves: mixed derivatives to third order
     reach the leaves and equal e3nn's (a contiguous copy saved inside the forward
@@ -1404,8 +1462,16 @@ def test_sevenn_inference_on_the_apple_gpu(opt, tmp_path, monkeypatch):
     )
     out = tmp_path / 'inference_results'
     device = ['--device', 'mps']
-    argv = ['sevenn_inference', '--output', str(out), '--batch', '2', *device,
-            '7net-0', str(data / 'systems' / 'hfo2.extxyz')]
+    argv = [
+        'sevenn_inference',
+        '--output',
+        str(out),
+        '--batch',
+        '2',
+        *device,
+        '7net-0',
+        str(data / 'systems' / 'hfo2.extxyz'),
+    ]
     with mock.patch('sys.argv', argv):
         inference_main()
 
@@ -1500,9 +1566,7 @@ def _step(model, batch):
     )
     loss.backward()
     vals = {
-        k: out[k].detach().cpu()
-        for k in KEYS
-        if k in out and k != KEY.ATOMIC_ENERGY
+        k: out[k].detach().cpu() for k in KEYS if k in out and k != KEY.ATOMIC_ENERGY
     }
     grads = {
         n: p.grad.detach().cpu().clone()
@@ -1823,3 +1887,320 @@ def test_the_same_graph_after_a_failed_call_is_not_padded_twice():
     assert int(out[KEY.EDGE_IDX].shape[1]) == n
     assert model._mps_plan.num_real == n
     _close(want, {k: out[k].detach().cpu() for k in KEYS if k in out})
+
+
+@needs_mps
+@pytest.mark.parametrize('grouped', [None, True, False])
+@pytest.mark.parametrize('tp_fn', [_tp, _tp_unequal, _tp_wide])
+@pytest.mark.parametrize('x_grad', [True, False])
+@pytest.mark.parametrize('pad', [0, 4])
+def test_fused_second_order_equals_e3nn(tp_fn, grouped, x_grad, pad, monkeypatch):
+    """Second order without create_graph, as in force training: the backward of the
+    first backward runs the fused kernels and equals e3nn."""
+    from sevenn.mps import kernels as mps_fused
+    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu
+
+    calls = []
+    second = mps_fused._uvu_second
+    monkeypatch.setattr(
+        mps_fused, '_uvu_second', lambda *a: calls.append(1) or second(*a)
+    )
+    torch.manual_seed(2)
+    tp = tp_fn().to('mps')
+    N, E = 9, 41
+    idx = torch.randint(0, N - 1, (2, E), device='mps')
+    if pad:
+        idx[:, E - pad :] = 0
+    x = torch.randn(N, tp.irreps_in1.dim, device='mps', requires_grad=x_grad)
+    y = torch.randn(E, tp.irreps_in2.dim, device='mps', requires_grad=True)
+    w = torch.randn(E, tp.weight_numel, device='mps')
+    if pad:
+        w[E - pad :] = 0.0
+    w.requires_grad_(True)
+    # the cotangent depends on a parameter, as obar does in a model
+    q = torch.randn(N, tp.irreps_out.dim, device='mps', requires_grad=True)
+    inputs = [t for t in (x, y, w) if t.requires_grad]
+    r = [torch.randn_like(t) for t in inputs]
+
+    def ref(x, y, w):  # pad edges contribute nothing and get zero gradients
+        R = E - pad
+        return torch.zeros(N, tp.irreps_out.dim, device='mps').index_add(
+            0, idx[0, :R], tp(x[idx[1, :R]], y[:R], w[:R])
+        )
+
+    K = FusedTP(tp, grouped=grouped)
+
+    def fused(x, y, w):
+        plan = EdgePlan()
+        if pad:
+            plan.expect_padded = (E - pad, E)
+        return FusedUvu.apply(x, y, w, K, plan.get(idx, N))
+
+    got = {}
+    for name, f in (('ref', ref), ('fused', fused)):
+        out = f(x, y, w)
+        g1 = torch.autograd.grad((out * q.tanh()).sum(), inputs, create_graph=True)
+        s2 = sum((g * t).sum() + 0.1 * g.pow(2).sum() for g, t in zip(g1, r))
+        g2 = torch.autograd.grad(s2, inputs + [q])
+        got[name] = [g.detach() for g in g1 + g2]
+    assert calls, 'the fused second-order kernels did not run'
+    for k, (a, b) in enumerate(zip(got['ref'], got['fused'])):
+        assert float((a - b).abs().max()) < 2e-5 * max(float(a.abs().max()), 1e-6), k
+
+
+def test_forward_groups_never_split_a_shared_output():
+    """Each output slot is written by exactly one forward group (otherwise grouped
+    kernels would lose the partial sums of all but one group)."""
+    from sevenn.mps import kernels as mps_fused
+
+    for wide in (False, True):
+        spec = mps_fused._spec(_tp_shared_out(wide))
+        for grouped in (None, True):
+            gf = mps_fused.kernel_layout(spec, grouped)['gf']
+            owner = {}
+            for gi, G in enumerate(gf):
+                for i in G:
+                    P = spec['paths'][i]
+                    for slot in range(P['os'], P['os'] + P['do']):
+                        assert owner.setdefault(slot, gi) == gi
+            assert sorted(i for G in gf for i in G) == list(
+                range(len(spec['paths']))
+            )
+
+
+@needs_mps
+@pytest.mark.parametrize('wide', [False, True])
+@pytest.mark.parametrize('grouped', [None, True, False])
+def test_kernels_with_shared_outputs_equal_e3nn(wide, grouped):
+    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu
+
+    torch.manual_seed(8)
+    tp = _tp_shared_out(wide).to('mps')
+    N, E = 9, 60
+    idx = torch.randint(0, N, (2, E), device='mps')
+    x = torch.randn(N, tp.irreps_in1.dim, device='mps', requires_grad=True)
+    y = torch.randn(E, tp.irreps_in2.dim, device='mps', requires_grad=True)
+    w = torch.randn(E, tp.weight_numel, device='mps', requires_grad=True)
+    K = FusedTP(tp, grouped=grouped)
+    v = torch.randn(N, tp.irreps_out.dim, device='mps')
+    got = []
+    for f in (
+        lambda: torch.zeros(N, tp.irreps_out.dim, device='mps').index_add(
+            0, idx[0], tp(x[idx[1]], y, w)
+        ),
+        lambda: FusedUvu.apply(x, y, w, K, EdgePlan().get(idx, N)),
+    ):
+        out = f()
+        g1 = torch.autograd.grad((out * v).sum(), (x, y, w), create_graph=True)
+        g2 = torch.autograd.grad(sum(g.pow(2).sum() for g in g1), (x, y, w))
+        got.append([out.detach()] + [g.detach() for g in g1] + list(g2))
+    for k, (a, b) in enumerate(zip(*got)):
+        assert float((a - b).abs().max()) < 2e-5 * max(float(a.abs().max()), 1e-6), k
+
+
+@needs_mps
+@pytest.mark.parametrize('mul', [32, 512, 1056])
+def test_yw_kernel_with_many_channels(mul):
+    """The y/w kernel's threadgroup stays within 1,024 threads for any multiple of 32
+    channels (1,056 channels once raised an error), and the SIMD layout check
+    passes on this GPU."""
+    from sevenn.mps import kernels as mps_fused
+    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu
+
+    tp = TensorProduct(
+        f'{mul}x0e+{mul}x1o',
+        '1x0e+1x1o',
+        f'{mul}x0e+{mul}x1o+{mul}x1o',
+        [(0, 0, 0, 'uvu', True), (1, 0, 1, 'uvu', True), (0, 1, 2, 'uvu', True)],
+        shared_weights=False,
+        internal_weights=False,
+    ).to('mps')
+    assert mps_fused._simd_layout_ok(mul)
+    assert mps_fused.yw_group_size(mul)[0] * mps_fused.yw_group_size(mul)[1] <= 1024
+    torch.manual_seed(9)
+    N, E = 5, 17
+    idx = torch.randint(0, N, (2, E), device='mps')
+    x = torch.randn(N, tp.irreps_in1.dim, device='mps')
+    y = torch.randn(E, tp.irreps_in2.dim, device='mps', requires_grad=True)
+    w = torch.randn(E, tp.weight_numel, device='mps', requires_grad=True)
+    K = FusedTP(tp)
+    assert K.simd
+    v = torch.randn(N, tp.irreps_out.dim, device='mps')
+    ref = torch.zeros(N, tp.irreps_out.dim, device='mps').index_add(
+        0, idx[0], tp(x[idx[1]], y, w)
+    )
+    out = FusedUvu.apply(x, y, w, K, EdgePlan().get(idx, N))
+    for a, b in zip(
+        torch.autograd.grad((ref * v).sum(), (y, w)),
+        torch.autograd.grad((out * v).sum(), (y, w)),
+    ):
+        assert float((a - b).abs().max()) < 2e-5 * float(a.abs().max())
+
+
+@needs_mps
+def test_simd_probe_is_float32_under_another_default_dtype(monkeypatch):
+    """The SIMD layout probe writes float32 buffers whatever torch's default dtype (a
+    float16 default used to give it half-size buffers and a wrong verdict)."""
+    from sevenn.mps import kernels as mps_fused
+
+    monkeypatch.setattr(mps_fused, '_simd_ok', {})
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        ok = mps_fused._simd_layout_ok(64)
+    finally:
+        torch.set_default_dtype(old)
+    assert ok
+
+
+@needs_mps
+def test_simd_layout_failure_falls_back_to_per_channel(monkeypatch):
+    from sevenn.mps import kernels as mps_fused
+
+    monkeypatch.setattr(mps_fused, '_simd_ok', {})
+    monkeypatch.setattr(mps_fused, '_SIMD_PROBE', 'not metal')
+    with pytest.warns(UserWarning, match='per-channel layout'):
+        assert not mps_fused.kernel_layout(mps_fused._spec(_tp_shared_out()))['simd']
+
+
+def test_kernel_layout_rule():
+    from sevenn.mps import kernels as mps_fused
+
+    def small():  # 9 accumulators: one group everywhere
+        return TensorProduct(
+            '4x0e',
+            '1x0e+1x1o+1x2e',
+            '4x0e+4x1o+4x2e',
+            [(0, 0, 0, 'uvu', True), (0, 1, 1, 'uvu', True), (0, 2, 2, 'uvu', True)],
+            shared_weights=False,
+            internal_weights=False,
+        )
+
+    for tp_fn in (small, _tp, _tp_unequal, _tp_wide):
+        spec = mps_fused._spec(tp_fn())
+        L = mps_fused.kernel_layout(spec)
+        paths = sorted(i for G in L['gf'] for i in G)
+        assert paths == list(range(len(spec['paths'])))  # every path once
+        assert sorted(i for G in L['gy'] for i in G) == paths
+        assert sorted(i for G in L['gx'] for i in G) == paths
+        if spec['live'] > mps_fused.GROUP_LIVE:
+            assert all(
+                sum(spec['paths'][i]['do'] for i in G) <= mps_fused.GROUP_BETA
+                for G in L['gf']
+            )
+        else:
+            assert len(L['gf']) == len(L['gx']) == len(L['gy']) == 1
+        assert (len(L['gy']) > 1) == (spec['live'] > mps_fused.GROUP_LIVE_YW)
+
+
+@needs_mps
+@pytest.mark.parametrize(
+    'irreps_in,irreps_out',
+    [
+        ('4x0e+3x1o', '5x0e'),  # reads a contiguous block of its input
+        ('2x0e+3x1o+2x0e', '3x0e'),  # reads scattered inputs
+    ],
+)
+def test_fused_linear_reads_only_the_inputs_it_needs(irreps_in, irreps_out):
+    from sevenn.mps import modules as mps_opt
+
+    lin = Linear(Irreps(irreps_in), Irreps(irreps_out), biases=True).to('mps')
+    x = torch.randn(300, lin.irreps_in.dim, device='mps', requires_grad=True)
+    ref = lin(x)
+    gref = torch.autograd.grad(ref.pow(2).sum(), x)[0]
+    mps_opt._fuse(lin, mps_opt.FusedLinear)
+    lin.eval()
+    out = lin(x)
+    assert float((ref - out).abs().max()) < 1e-5
+    g = torch.autograd.grad(out.pow(2).sum(), x)[0]
+    assert float((gref - g).abs().max()) < 1e-5
+    a, b, rows, W = lin._map.dense()
+    assert W.shape[0] < lin.irreps_in.dim  # only the inputs read
+    assert (rows is None) == (irreps_in == '4x0e+3x1o')
+
+
+@needs_mps
+def test_train_mode_polar_losses_equal_e3nn():
+    """Training on the SevenNet-Polar outputs: a loss on Born effective charges and
+    the dielectric tensor as well as energy, forces and stress (a Direct model takes
+    no field; the field force Z*.E is added outside the model). Every parameter
+    gradient equals e3nn's, and the same parameters get one."""
+    from sevenn.mps import modules as mps_opt
+
+    graph = _graph()
+    ref = _e3nn_on_gpu(_build(_config()))
+    model = _e3nn_on_gpu(_build(_config()))
+    for m in (ref, model):
+        m.set_is_batch_data(False)
+        m.train()
+    rep = mps_opt.enable(model)
+    assert rep['conv_fused'] > 0 and rep['conv_e3nn'] == 0
+    keys = (
+        KEY.PRED_TOTAL_ENERGY,
+        KEY.PRED_FORCE,
+        KEY.PRED_STRESS,
+        KEY.PRED_BORN_EFFECTIVE_CHARGES,
+        KEY.PRED_DIELECTRIC_TENSOR,
+    )
+    losses, grads = [], []
+    for m in (ref, model):
+        out = m(graph.clone().to('mps'))
+        assert all(k in out for k in keys)
+        loss = sum(out[k].pow(2).mean() for k in keys)
+        loss.backward()
+        losses.append(float(loss.detach().cpu()))
+        grads.append(
+            {
+                n: None if p.grad is None else p.grad.detach().cpu().clone()
+                for n, p in m.named_parameters()
+            }
+        )
+    assert abs(losses[0] - losses[1]) < 1e-5 * losses[0]
+    assert grads[0].keys() == grads[1].keys()
+    g0, g1 = grads
+    assert [n for n, g in g0.items() if (g is None) != (g1[n] is None)] == []
+    assert any(v is not None for v in grads[0].values())
+    for n, gr in grads[0].items():
+        if gr is not None:
+            assert float((gr - grads[1][n]).abs().max()) < 1e-4 * max(
+                float(gr.abs().max()), 1e-3
+            ), n
+
+
+@needs_mps
+@pytest.mark.parametrize(
+    'num_nodes,num_edges,pad,ordered',
+    [
+        (1, 0, 0, False),
+        (5, 0, 0, False),
+        (3, 4, 0, False),
+        (97, 3000, 0, False),
+        (97, 3000, 256, False),
+        (2000, 150_000, 0, True),
+        (4116, 400_000, 512, False),
+        (20_000, 2_100_000, 0, False),
+    ],
+)
+def test_edge_plan_built_on_the_gpu_equals_the_numpy_orders(
+    num_nodes, num_edges, pad, ordered
+):
+    from sevenn.mps.kernels import EdgePlan
+
+    rng = np.random.default_rng(num_edges)
+    idx = rng.integers(0, num_nodes, (2, num_edges))
+    if ordered:  # as a neighbour list gives them: by destination
+        idx = idx[:, np.argsort(idx[0], kind='stable')]
+    if pad:
+        idx[:, num_edges - pad :] = 0
+    p = EdgePlan()
+    if pad:
+        p.expect_padded = (num_edges - pad, num_edges)
+    p.get(torch.from_numpy(idx).to('mps'), num_nodes)
+    num_real = num_edges - pad
+    assert (p.num_edges, p.num_real, p.num_nodes) == (num_edges, num_real, num_nodes)
+    assert p.expect_padded is None
+    want = _numpy_plan(idx, num_nodes, num_real)
+    for name, ref in want.items():
+        got = getattr(p, name)
+        assert got.device.type == 'mps' and got.dtype == torch.int32, name
+        assert np.array_equal(got.cpu().numpy(), ref), name

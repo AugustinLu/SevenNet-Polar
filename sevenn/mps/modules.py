@@ -21,7 +21,7 @@ param.data are not noticed, move the model to the CPU and back after those.
 
 import copy
 import warnings
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Set
 
 import numpy as np
 import torch
@@ -49,6 +49,17 @@ SELFCONN_ALL_TYPES = 8
 # above this many nonzeros PyTorch's dense mm beats the sparse kernel (measured on
 # an M5 Pro with a larger model: 133 -> 100 ms per step at 324 atoms)
 LINEAR_MAX_NNZ = 100_000
+# train mode: above this many entries a dense matrix rebuilt from the weights at each
+# call (all atom types of a self-connection at once) is slower than e3nn's own code,
+# which multiplies only the nonzero blocks: the large self-connections of
+# SevenNet-PM-M build 9.7-20 M entries and run 2.5-2.7x slower (M5 Pro, training at
+# 96 and 768 atoms); every node layer of SevenNet-PM-S and 7net-0 (at most 1.6 M)
+# runs faster dense
+TRAIN_DENSE_MAX = 2_000_000
+# Eval mode: from this many rows (atoms) on, a fused linear layer multiplies by its
+# dense matrix (one matrix product) instead of running its sparse kernel, which is
+# faster only for small inputs (crossover between 96 and 324 atoms on an M5 Pro)
+LINEAR_DENSE_ROWS = 256
 
 
 def _matrix_triplets(fn, ni: int, batch: int = 2048):
@@ -251,6 +262,8 @@ class FusedLinear(_DerivedTables, Linear):
         None keeps e3nn there. Built at the first call in train mode, so inference
         never pays for it."""
         ni, no = self.irreps_in.dim, self.irreps_out.dim
+        if ni * no > TRAIN_DENSE_MAX:
+            return None  # e3nn's block products are faster
         probe = copy.deepcopy(self).cpu().double()
         probe.__class__ = Linear
         for n in ('_map', '_ver', '_train'):
@@ -299,6 +312,13 @@ class FusedLinear(_DerivedTables, Linear):
             return out if vec is None else out + vec.build(self.bias)
         if self.__dict__.get('_ver') != _param_key(self.weight, self.bias):
             self._build()  # e.g. load_state_dict after enable
+        if features.shape[0] >= LINEAR_DENSE_ROWS:
+            a, b, rows, W = self._map.dense()
+            if rows is not None:
+                features = features.index_select(1, rows)
+            elif (a, b) != (0, features.shape[1]):
+                features = features[:, a:b]
+            return torch.addmm(self._map.bias, features, W)
         return CsrApply.apply(features, self._map, None)
 
 
@@ -384,6 +404,10 @@ class FusedSelfConnection(_DerivedTables, FullyConnectedTensorProduct):
         once with random weights. Built at the first call in train mode, so inference
         never pays for it."""
         ni, nt, no = self.irreps_in1.dim, self.irreps_in2.dim, self.irreps_out.dim
+        if nt <= SELFCONN_ALL_TYPES and ni * no * nt > TRAIN_DENSE_MAX:
+            # e3nn's block products are faster; with many types e3nn multiplies by
+            # every type, so the loop over the types present stays
+            return None
         ref = copy.deepcopy(self).cpu().double()
         ref.__class__ = FullyConnectedTensorProduct
         for n in ('_map', '_ver', '_train'):
