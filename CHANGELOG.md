@@ -5,7 +5,8 @@ All notable changes to this project will be documented in this file.
 Faster Apple GPU kernels, and larger systems on the Apple GPU as an option. Results agree with
 e3nn to float32 rounding; the CUDA, FlashTP and NVIDIA LAMMPS paths are not modified. Measured
 on an M5 Pro (PyTorch 2.14.1, ZrO2, SevenNet-PM-S, 7net-0 and 7net-omni) against 0.3.3: the ASE
-step (energy, forces, stress) is 1.3-1.9x faster at 96-768 atoms (1.7-1.9x at 768); a training
+step (energy, forces, stress) is 1.3-1.9x faster at 96-768 atoms (1.7-1.9x at 768; SevenNet-PM-M,
+measured for the user guide: 2.1x at 96 atoms, 2.5x at 768); a training
 step on 4 x 96 atoms 1.5x faster, with about 20% less memory kept for the backward pass; the
 largest single-structure training batch grows from 1,500 to 2,592 atoms (SevenNet-PM-S) and from
 2,592 to 4,116 (7net-0). Within a 24 GB limit on process memory the largest force call grows from

@@ -77,21 +77,45 @@ files; per-atom stress is not available.
 
 ## Performance
 
-ZrO2, energy, forces and stress per ASE call (ms): the median of 10 calls after 3 warm-up calls,
-averaged over two runs on the GPU (one on the CPU); MacBook Pro M5 Pro (48 GB), PyTorch 2.14.1.
-Fused: this release; e3nn on the GPU and the CPU: the reference code, unchanged since 0.3.3 and
-measured with it:
+ZrO2 cells (the 12-atom cell repeated, rattled), MacBook Pro M5 Pro (48 GB), PyTorch 2.14.1, 24 GB
+limit on process memory. Columns by version: e3nn on the GPU is the reference code (0.2, or any
+version with `SEVENN_DISABLE_MPS=1`); 0.3 to 0.3.3 run the same kernels at the same speed (0.3.1
+fixed an NVIDIA pair style, 0.3.2 padded training batches, 0.3.3 moved the code into one
+subpackage), measured with 0.3.3.
 
-| Model, atoms | fused | e3nn on GPU | CPU |
-|---|---|---|---|
-| 7net-0, 96 | 12.7 | 145 | 271 |
-| 7net-0, 768 | 33.3 | 1,011 | |
-| 7net-l3i5, 96 | 17.3 | 380 | 693 |
-| 7net-l3i5, 768 | 60.5 | > 20 GB | |
-| SevenNet-PM-S, 96 | 14.1 | 254 | 488 |
-| SevenNet-PM-S, 768 | 43.6 | > 20 GB | |
+Energy, forces and stress per ASE call (ms): the median of 10 calls after 3 warm-up calls, averaged
+over two runs (one on the CPU):
 
-"> 20 GB": stopped at the memory cap of the measurement; empty: not measured. Training numbers:
+| Model, atoms | CPU | e3nn on GPU | 0.3 to 0.3.3 | 0.3.4 |
+|---|---|---|---|---|
+| 7net-0, 96 | 240 | 146 | 16.0 | 12.2 |
+| 7net-0, 768 |  | 1,002 | 63.2 | 33.6 |
+| 7net-0, 1,500 |  |  | 126 | 60.8 |
+| 7net-l3i5, 96 | 656 | 368 | 22.1 | 17.7 |
+| 7net-l3i5, 768 |  | > 24 GB | 103 | 61.6 |
+| 7net-l3i5, 1,500 |  |  | 192 | 110 |
+| 7net-omni, 96 | 2,482 | 1,150 | 46.9 | 30.9 |
+| 7net-omni, 768 |  | > 24 GB | 275 | 151 |
+| 7net-omni, 1,500 |  |  | > 24 GB | > 24 GB |
+| SevenNet-PM-S, 96 | 459 | 252 | 19.2 | 15.5 |
+| SevenNet-PM-S, 768 |  | 1,764 | 72.9 | 44.5 |
+| SevenNet-PM-S, 1,500 |  |  | 135 | 76.8 |
+| SevenNet-PM-M, 96 | 3,298 | 1,478 | 53.6 | 26.1 |
+| SevenNet-PM-M, 768 |  | > 24 GB | 408 | 162 |
+| SevenNet-PM-M, 1,500 |  |  | > 24 GB | > 24 GB |
+
+Largest force call (atoms) that ran within the 24 GB limit, on the ladder 96, 324, 768, 1,500,
+2,592, 4,116, 6,144, 8,748, 12,000, 15,972, 20,736, 26,364, ...: the next size stopped.
+
+| Model | e3nn on GPU | 0.3 to 0.3.3 | 0.3.4 | 0.3.4, `SEVENN_MPS_RADIAL_CHUNK=auto` |
+|---|---|---|---|---|
+| 7net-0 | 768 | 6,144 | 8,748 | 26,364 |
+| 7net-l3i5 | 324 | 4,116 | 4,116 | 12,000 |
+| 7net-omni | 96 | 768 | 768 | 2,592 |
+| SevenNet-PM-S | 768 | 4,116 | 4,116 | 20,736 |
+| SevenNet-PM-M | 96 | 768 | 768 | 1,500 |
+
+"> 24 GB": stopped at the memory limit; empty: not measured. Training numbers:
 `examples/apple_gpu/README.md`.
 
 ## Chunked radial weights (larger systems)
