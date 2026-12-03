@@ -373,6 +373,7 @@ class SevenNetCalculator(Calculator):
             tabulate_radial(self.model, knots, r_min)
         finally:
             self.model.to(self.device)
+        self.model.eval()  # the new table modules too
         return knots
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):

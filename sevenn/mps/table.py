@@ -19,7 +19,7 @@ radial_r_min=...), upstream's argument names):
   networks. SEVENN_MPS_RADIAL_CHUNK does not change this: tables and chunking go
   together, chunking (eval mode only) applying to the convolutions that are not
   tabulated (radial_table=False; a convolution whose table kernels do not
-  compile). Training keeps the exact networks, unchunked.
+  compile). `sevenn train` keeps the exact networks, unchunked.
 - radial_table=True: every convolution, on any device (a model instance is copied
   first). False: exact networks.
 - On the Apple GPU the environment variable SEVENN_MPS_RADIAL_TABLE is read when

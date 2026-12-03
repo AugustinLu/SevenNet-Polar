@@ -16,21 +16,22 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
   weights and no weight gradient in calculator calls, MD and LAMMPS. On by default for a
   checkpoint (name or path) on the Apple GPU; `radial_table=False` or
   `SEVENN_MPS_RADIAL_TABLE=off` keeps the exact networks, `SEVENN_MPS_RADIAL_TABLE=<knots>` sets
-  the knots. Knots every 0.01 A from 0 to the cutoff (501 for a 5 A cutoff, 601 for 6 A;
-  upstream: 0.002 A), so an XPLOR r_on given in 0.01 A is a knot; forces, stress and Born charges
-  are as close to the float64 networks as with upstream's grid. Eval mode and first derivatives.
-  `sevenn train` never uses tables; in a calculator's model the tables replace the radial
-  networks, in train mode too, so build it with `radial_table=False` to train from it or save
-  it. Hessians by autograd through the tables are within about
-  1e-3 eV/A^2 at this grid: use `radial_table=False` (or a 0.002 A grid through `radial_knots`)
-  for them. M5 Pro, ZrO2, against the 0.3.4 release in the same run: ASE step 1.1-1.5x faster
-  (96 to 768 atoms); MD 1.4-1.5x at 768 atoms (SevenNet-PM-S, 7net-0, 7net-omni) and 1.6x at 2,592
-  atoms (SevenNet-PM-S), with MPS memory at 768 atoms down from 2.2 to 0.2 GB (7net-omni: 8.8 to
-  2.2 GB); at 6,144 atoms 2.1x faster than 0.3.4 with chunked radial weights (SevenNet-PM-S).
-  Largest force call within 24 GB: SevenNet-PM-S 58,956 atoms (0.3.4 chunked: 20,736), 7net-0
-  69,984 (26,364), 7net-omni 12,000 (2,592). Mac mini M2 (8 GB): SevenNet-PM-S and 7net-0 up to
-  6,144 atoms within 5 GB (0.3.4: 324 and 768), and 7net-omni at 96 atoms (0.3.4: none); the user
-  guide has both machines. Forces agree with the CPU to 1e-5 eV/A, as the exact networks do.
+  the knots. Knots every 0.01 A from `radial_r_min` (0 by default) to the cutoff (501 for a 5 A
+  cutoff, 601 for 6 A; upstream: 0.002 A), so an XPLOR r_on given in 0.01 A is a knot when the
+  cutoff is too; forces, stress and Born charges are as close to the float64 networks as with
+  upstream's grid. Eval mode and first derivatives. `sevenn train` never uses tables; in a
+  calculator's model the tables replace the radial networks, in train mode too, so build it with
+  `radial_table=False` to train from it or save it. Hessians by autograd through the tables are
+  within about 1e-3 eV/A^2 at this grid: use `radial_table=False` and train mode (or a 0.002 A
+  grid through `radial_knots`) for them. M5 Pro, ZrO2, against the 0.3.4 release in the same
+  run: ASE step 1.1-1.5x faster (96 to 768 atoms); MD 1.4-1.5x at 768 atoms (SevenNet-PM-S,
+  7net-0, 7net-omni) and 1.6x at 2,592 atoms (SevenNet-PM-S), with MPS memory at the end of MD
+  at 768 atoms down from 2.2-2.3 to 0.2 GB (7net-omni: 8.8 to 2.2 GB); at 6,144 atoms 2.1x
+  faster than 0.3.4 with chunked radial weights (SevenNet-PM-S). Largest force call within 24
+  GB: SevenNet-PM-S 58,956 atoms (0.3.4 chunked: 20,736), 7net-0 69,984 (26,364), 7net-omni
+  12,000 (2,592). Mac mini M2 (8 GB): SevenNet-PM-S and 7net-0 up to 6,144 atoms within 5 GB
+  (0.3.4: 324 and 768), and 7net-omni at 96 atoms (0.3.4: none); the user guide has both
+  machines. Forces agree with the CPU to 1e-5 eV/A, as the exact networks do.
 - `sevenn/nn/radial_table_d2.py`: upstream's tables with second derivatives in r (below).
 
 ### Changed
@@ -54,11 +55,12 @@ Radial networks as tables on the Apple GPU, for inference, by default for checkp
 
 ### Known issues
 - **`e3gnn/parallel` with CUDA-aware MPI** can give slightly wrong forces that change from run to
-  run when a subdomain is narrower than the pair cutoff plus the neighbor skin, so that LAMMPS
-  exchanges ghost atoms in more than one swap per direction. Larger subdomains are not affected.
-  The communication code comes from upstream SevenNet, so every SevenNet-Polar release has it.
-  Workarounds: `OFF_E3GNN_PARALLEL_CUDA_MPI=1` (communication through host buffers), or a neighbor
-  skin small enough that the cutoff plus the skin fits in one subdomain.
+  run in a box with a non-periodic direction (a slab, for example) when a subdomain is narrower
+  than the pair cutoff plus the neighbor skin, so that LAMMPS exchanges ghost atoms in more than
+  one swap per direction. Larger subdomains are not affected. The communication code involved
+  comes from upstream SevenNet. Workarounds: `OFF_E3GNN_PARALLEL_CUDA_MPI=1` (communication
+  through host buffers), or a neighbor skin small enough that the cutoff plus the skin fits in one
+  subdomain.
 
 ## [SevenNet-Polar 0.3.4] - 2026-12-02
 A performance release: faster Apple GPU kernels, larger systems on the Apple GPU as an option, and

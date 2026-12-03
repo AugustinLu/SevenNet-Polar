@@ -128,23 +128,25 @@ from 1 December, 0.3.5 from 2 December; another load on the machine gives other 
 
 The same cells and method on the entry Mac mini (M2, 8 GB of unified memory), PyTorch 2.15.0, with
 a 5 GB limit on process memory so that macOS keeps the rest. 0.3.4 is the release; 0.3.5 runs with
-its default radial tables. Energy, forces and stress per ASE call (ms), averaged over two runs on
-the GPU (one at 324 atoms); one run on the CPU.
+its default radial tables. Energy, forces and stress per ASE call (ms), the median of 10 calls after
+3 warm-up calls: 0.3.4 and 0.3.5 averaged over two runs (one at 324 atoms); the CPU at 96 atoms one
+run on 2 December; the CPU at 324 atoms and e3nn on the GPU one run of an earlier benchmark.
 
 | Model, atoms | CPU | e3nn on GPU | 0.3.4 | 0.3.5 |
 |---|---|---|---|---|
-| 7net-0, 96 | 404 | 541 | 37.3 | 32.0 | 9.9 |
-| 7net-0, 324 | | | 44.8 | 29.9 | |
-| 7net-0, 768 |  |  | 86.8 | 57.4 | 24.4 |
-| 7net-omni, 96 | > 5 GB | > 5 GB | > 5 GB | 76.1 | 24.6 |
-| SevenNet-PM-S, 96 | 792 | > 5 GB | 31.7 | 27.9 | 12.5 |
-| SevenNet-PM-S, 324 | | | 60.3 | 44.5 | |
-| SevenNet-PM-S, 768 |  |  | > 5 GB | 88.1 | 30.6 |
+| 7net-0, 96 | 404 | 541 | 37.3 | 32.0 |
+| 7net-0, 324 | 1,311 | > 5 GB | 44.8 | 29.9 |
+| 7net-0, 768 |  |  | 86.8 | 57.4 |
+| 7net-omni, 96 | > 5 GB | > 5 GB | > 5 GB | 76.1 |
+| SevenNet-PM-S, 96 | 792 | > 5 GB | 31.7 | 27.9 |
+| SevenNet-PM-S, 324 | > 5 GB |  | 60.3 | 44.5 |
+| SevenNet-PM-S, 768 |  |  | > 5 GB | 88.1 |
 
-Largest force call (atoms) within the 5 GB limit, on the ladder above, one run per size (0.3.5
-ASE call at that size: SevenNet-PM-S 648 ms, 7net-0 395 ms; the 0.3.4 limits of SevenNet-PM-S and
-7net-0 from a run of its release candidate). `SEVENN_MPS_RADIAL_CHUNK=auto` did not raise the 0.3.4
-limits on this machine.
+"> 5 GB": stopped at the memory limit; empty: not measured. Largest force call (atoms) within the
+5 GB limit, on the ladder above, one run per size (0.3.5 ASE call at that size, 3 calls after 1
+warm-up call: SevenNet-PM-S 648 ms, 7net-0 395 ms; the 0.3.4 limits of SevenNet-PM-S and 7net-0
+from a run of its release candidate). `SEVENN_MPS_RADIAL_CHUNK=auto` did not raise the 0.3.4 limits
+of SevenNet-PM-S and 7net-0 on this machine.
 
 | Model | e3nn on GPU | 0.3.4 | 0.3.5 |
 |---|---|---|---|
@@ -187,13 +189,14 @@ faster calls, much less memory, and so much larger systems; forces stay within a
 of the exact networks. `SevenNetCalculator(..., radial_table=False)` or
 `SEVENN_MPS_RADIAL_TABLE=off` keeps the exact networks; `radial_knots` sets the table size. The
 default on the Apple GPU is a 0.01 A knot step from `radial_r_min` (0 by default) to the cutoff
-(501 knots for a 5 A cutoff, 601 for 6 A; upstream uses 0.002 A), so an XPLOR `cutoff_on` given in
-0.01 A is a knot; below `radial_r_min` the first cubic extrapolates. With it,
-forces, stress and Born charges are as close to the float64 networks as with upstream's grid and
-as the float32 networks themselves (about 5e-6 eV/A on an M5 Pro, five models). Hessians by
-autograd through the tables carry the table's second-derivative error, up to about 1e-3 eV/A^2
-(Gamma phonon frequencies within about 1e-3 THz): for them, build the calculator with
-`radial_table=False`, or with `radial_knots` for a 0.002 A step (3,001 knots for a 6 A cutoff,
+(501 knots for a 5 A cutoff, 601 for 6 A; upstream uses 0.002 A), so with a cutoff and
+`radial_r_min` given in 0.01 A, an XPLOR `cutoff_on` given in 0.01 A is a knot; below
+`radial_r_min` the first cubic extrapolates. With it, forces, stress and Born charges are as
+close to the float64 networks as with upstream's grid and as the float32 networks themselves
+(about 5e-6 eV/A on an M5 Pro, five models). Hessians by autograd through the tables carry the
+table's second-derivative error, up to about 1e-3 eV/A^2 (Gamma phonon frequencies within about
+1e-3 THz): for them, build the calculator with `radial_table=False` and put its model in train
+mode (see Limits), or use `radial_knots` for a 0.002 A step (3,001 knots for a 6 A cutoff,
 2-3e-5 eV/A^2, as the float32 networks). Tables are for inference: `sevenn train` never uses
 them, but in a calculator's model they replace the radial networks, in train mode too; build the
 calculator with `radial_table=False` to train from its model or save it.

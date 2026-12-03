@@ -2,8 +2,8 @@
 with second derivatives in r, on every device. Upstream's _Hermite saves t as a
 constant in its backward, so under create_graph d2w/dr2 is silently missing
 (training on forces, and the Born charges and field outputs of SevenNet-Polar
-models that differentiate twice). The calculator converts every table of its
-model with second_order_tables()."""
+models that differentiate twice). The calculator converts every kernel=False
+table of its model with second_order_tables()."""
 
 import torch
 
