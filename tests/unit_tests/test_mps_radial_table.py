@@ -126,8 +126,8 @@ def test_calculator_radial_table_with_padding_and_chunking_switch(monkeypatch):
     for kw, env in (
         (dict(radial_table=True, radial_knots=128, mps_opt='off'), ''),
         (dict(radial_table=True, radial_knots=128), ''),
-        (dict(), '128'),
-        (dict(), '128'),
+        ({}, '128'),
+        ({}, '128'),
     ):
         monkeypatch.setenv('SEVENN_MPS_RADIAL_TABLE', env)
         monkeypatch.setenv('SEVENN_MPS_RADIAL_CHUNK', 'on' if len(res) == 3 else '')
