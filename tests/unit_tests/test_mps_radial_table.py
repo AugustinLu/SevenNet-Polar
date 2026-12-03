@@ -1,6 +1,7 @@
 """Radial tables read inside the fused Metal kernels (sevenn/mps/table.py; tables
 from upstream's sevenn/nn/radial_table.py)."""
 
+import pathlib
 from types import SimpleNamespace
 
 import pytest
@@ -1152,3 +1153,309 @@ def _model_hessian_check():
     assert abs(up - fd_up) > 1e-4 * max(
         1.0, abs(fd_up)
     ), res  # upstream's table misses d2w/dr2
+
+
+def test_off_grid_r_on_is_found():
+    import warnings
+
+    from sevenn.mps import table as mps_table
+
+    def model(r_on, cutoff=5.0):
+        cut = SimpleNamespace(r_on=r_on) if r_on is not None else SimpleNamespace()
+        return SimpleNamespace(
+            _modules={'edge_embedding': SimpleNamespace(cutoff_function=cut)},
+            cutoff=cutoff,
+        )
+
+    assert mps_table.off_grid_r_on(model(4.5), 0.0, 501) is None
+    assert mps_table.off_grid_r_on(model(4.456), 0.0, 501) == 4.456
+    assert mps_table.off_grid_r_on(model(4.456), 0.0, 1251) is None  # 0.004 A
+    assert mps_table.off_grid_r_on(model(None), 0.0, 501) is None
+    assert mps_table.off_grid_r_on(model(4.456), 4.5, 51) is None  # below r_min
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert mps_table.step_knots(model(4.456), 0.0, warn=False) == 501
+
+
+def _checkpoint_with_r_on(tmp_path, r_on):
+    """7net-0 with its XPLOR r_on moved (same weights): a custom checkpoint."""
+    from sevenn.util import pretrained_name_to_path
+
+    cp = torch.load(
+        pretrained_name_to_path('7net-0'), map_location='cpu', weights_only=False
+    )
+    cp['config']['cutoff_function'] = dict(
+        cp['config']['cutoff_function'], cutoff_on=r_on
+    )
+    path = tmp_path / f'r_on_{r_on}.pth'
+    torch.save(cp, path)
+    return path
+
+
+@needs_mps
+def test_checkpoint_path_with_off_grid_r_on_keeps_the_exact_networks(
+    tmp_path, monkeypatch
+):
+    """The implicit default on the Apple GPU for a checkpoint given as a path (str
+    or pathlib): r_on on the 0.01 A grid gets the tables (7net-0's own r_on, 4.5
+    A); r_on off it (4.456 A) keeps the exact networks, with a warning, as
+    radial_table=False does. Asked for (radial_table=True), it tabulates and warns;
+    radial_knots that put r_on on a knot tabulate without a warning."""
+    import warnings
+
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.nn.radial_table import RadialTable
+    from sevenn.util import pretrained_name_to_path
+
+    for k in (
+        'SEVENN_MPS_RADIAL_TABLE',
+        'SEVENN_DISABLE_MPS',
+        'SEVENN_MPS_RADIAL_CHUNK',
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    def tables(calc):
+        return sum(isinstance(m, RadialTable) for m in calc.model.modules())
+
+    on_grid = pretrained_name_to_path('7net-0')
+    for path in (str(on_grid), pathlib.Path(on_grid)):
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', UserWarning)
+            calc = SevenNetCalculator(path, device='mps')
+        assert calc.radial_knots == 501 and tables(calc) == 5
+
+    off = _checkpoint_with_r_on(tmp_path, 4.456)
+    with pytest.warns(UserWarning, match='radial networks stay exact'):
+        calc = SevenNetCalculator(off, device='mps')
+    assert calc.radial_knots == 0 and tables(calc) == 0
+    assert 'conv_radial_table' not in mps.report(calc.model)
+    cut = calc.model._modules['edge_embedding'].cutoff_function
+    assert abs(float(cut.r_on) - 4.456) < 1e-12
+    exact = SevenNetCalculator(off, device='mps', radial_table=False)
+    # the same networks and kernels: float32 run-to-run differences only (6e-8)
+    assert float((_forces(calc) - _forces(exact)).abs().max()) < 1e-6
+
+    with pytest.warns(UserWarning, match='not on a knot'):
+        calc = SevenNetCalculator(str(off), device='mps', radial_table=True)
+    assert calc.radial_knots == 501 and tables(calc) == 5
+    # 1251 knots: a 0.004 A step, r_on = 4.456 is knot 1114
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UserWarning)
+        calc = SevenNetCalculator(off, device='mps', radial_knots=1251)
+    assert calc.radial_knots == 1251 and tables(calc) == 5
+
+
+def test_kernel_tables_get_second_derivatives_off_cuda():
+    """A table made with kernel=True (upstream's CuPy path) off CUDA runs
+    upstream's first-order _Hermite; second_order_tables converts it too, and its
+    second derivatives then equal those of a kernel=False table. On CUDA its
+    kernels refuse create_graph (checked on the backward alone: no CuPy here)."""
+    from sevenn.nn.radial_table import RadialTable
+    from sevenn.nn.radial_table_d2 import (
+        RadialTableD2,
+        _HermiteKernelD1,
+        second_order_tables,
+    )
+
+    torch.manual_seed(0)
+    knots, W, r0, r1 = 17, 5, 0.5, 4.5
+    h = (r1 - r0) / (knots - 1)
+    coef = torch.randn(knots - 1, 4, W, dtype=torch.float64)
+    tabs = torch.nn.ModuleList(
+        [RadialTable(coef, r0, h, kernel=True), RadialTable(coef, r0, h)]
+    )
+    r = torch.tensor([0.2, 0.93, 2.9, 4.6], dtype=torch.float64, requires_grad=True)
+    g = torch.randn(r.shape[0], W, dtype=torch.float64)
+    H_before, _ = _hessian_diagonal(tabs[0], r, g)
+    assert second_order_tables(tabs) == 2
+    assert all(type(m) is RadialTableD2 for m in tabs) and tabs[0].kernel
+    H_kernel, _ = _hessian_diagonal(tabs[0], r, g)
+    H_plain, _ = _hessian_diagonal(tabs[1], r, g)
+    assert torch.equal(H_kernel, H_plain)
+    assert not torch.allclose(H_before, H_plain, rtol=1e-3)
+    with torch.enable_grad(), pytest.raises(RuntimeError, match='first derivatives'):
+        _HermiteKernelD1.backward(None, torch.zeros(1, W))
+
+
+def test_calculator_converts_a_kernel_table_instance():
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.nn.radial_table import RadialTable, tabulate_radial
+    from sevenn.nn.radial_table_d2 import RadialTableD2
+
+    model = _build(_config())
+    tabulate_radial(model, 64, kernel=True)
+    calc = SevenNetCalculator(model, file_type='model_instance', device='cpu')
+    tables = [m for m in calc.model.modules() if isinstance(m, RadialTable)]
+    assert len(tables) == 3
+    assert all(type(m) is RadialTableD2 and m.kernel for m in tables)
+
+
+def _radial_state(model):
+    from sevenn.nn.radial_table import _convolutions
+
+    return [
+        (
+            name,
+            conv.weight_nn,
+            conv.key_weight_input,
+            conv.__dict__.get('denominator_folded', 'absent'),
+        )
+        for name, conv in _convolutions(model)
+    ]
+
+
+def test_failed_fit_leaves_every_radial_network_as_it_was(monkeypatch):
+    """Upstream's tabulate_radial fails at the second convolution: through
+    tabulate_radial_atomic no convolution keeps a table, and the denominator flag
+    set before the failed fit is put back (also when the attribute was absent, as
+    in pickles older than it); the model computes as before."""
+    from sevenn.nn import radial_table
+    from sevenn.nn.radial_table import RadialTable
+    from sevenn.nn.radial_table_d2 import tabulate_radial_atomic
+
+    model = _build(_config())
+    model.set_is_batch_data(False)
+    convs = dict(radial_table._convolutions(model))
+    del convs['1_convolution'].__dict__['denominator_folded']  # an old pickle
+    before = _radial_state(model)
+    assert [s[3] for s in before] == [False, 'absent', False]
+    real, calls = radial_table._table, []
+
+    def fail_second(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError('test: fit failed')
+        return real(*a, **k)
+
+    monkeypatch.setattr(radial_table, '_table', fail_second)
+    with pytest.raises(RuntimeError, match='fit failed'):
+        tabulate_radial_atomic(model, 64, 0.0)
+    after = _radial_state(model)
+    assert [(n, k, f) for n, _, k, f in after] == [
+        (n, k, f) for n, _, k, f in before
+    ]
+    assert all(a[1] is b[1] for a, b in zip(after, before))
+    assert not any(isinstance(m, RadialTable) for m in model.modules())
+    monkeypatch.undo()
+    assert tabulate_radial_atomic(model, 64, 0.0) == list(convs)
+    # upstream reads an absent flag as folded and leaves it absent
+    flags = [c.__dict__.get('denominator_folded', 'absent') for c in convs.values()]
+    assert flags == [True, 'absent', True]
+
+
+@needs_mps
+def test_failed_fit_on_the_apple_gpu_leaves_the_model_as_it_was(monkeypatch):
+    """sevenn.mps.table.tabulate with a fit that fails part way: the model is back
+    on the Apple GPU, switched, with its exact networks, and gives the forces it
+    gave before."""
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.mps import table as mps_table
+    from sevenn.nn import radial_table
+    from sevenn.nn.radial_table import RadialTable
+
+    for k in (
+        'SEVENN_MPS_RADIAL_TABLE',
+        'SEVENN_DISABLE_MPS',
+        'SEVENN_MPS_RADIAL_CHUNK',
+    ):
+        monkeypatch.delenv(k, raising=False)
+    calc = SevenNetCalculator('7net-0', device='mps', radial_table=False)
+    f0 = _forces(calc)
+    before = _radial_state(calc.model)
+    real, calls = radial_table._table, []
+
+    def fail_third(*a, **k):
+        calls.append(1)
+        if len(calls) == 3:
+            raise RuntimeError('test: fit failed')
+        return real(*a, **k)
+
+    monkeypatch.setattr(radial_table, '_table', fail_third)
+    with pytest.raises(RuntimeError, match='fit failed'):
+        mps_table.tabulate(calc.model, None, 0.0)
+    assert len(calls) == 3
+    after = _radial_state(calc.model)
+    assert [(n, k, f) for n, _, k, f in after] == [
+        (n, k, f) for n, _, k, f in before
+    ]
+    assert not any(isinstance(m, RadialTable) for m in calc.model.modules())
+    assert mps.report(calc.model)['conv_fused'] == 5
+    assert float((_forces(calc) - f0).abs().max()) < 1e-6
+
+
+@needs_mps
+def test_knot_coordinates_dropped_after_a_forward_that_raised(monkeypatch):
+    """A call that raises after the knot coordinates were made (here in the table
+    kernels) leaves none in the edge plan; the next call computes as before."""
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.mps import modules as mps_opt
+
+    calc = SevenNetCalculator(
+        _build(_config()),
+        file_type='model_instance',
+        device='mps',
+        radial_table=True,
+        radial_knots=128,
+    )
+    f0 = _forces(calc)
+    graph = _graph()
+    ref = _run(calc.model, graph)
+
+    class Broken:
+        @staticmethod
+        def apply(*a):
+            raise RuntimeError('test: kernel failed')
+
+    monkeypatch.setattr(mps_opt, 'TableUvu', Broken)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='kernel failed'):
+            _run(calc.model, graph)
+        assert '_table_coords' not in calc.model._mps_plan.__dict__
+    monkeypatch.undo()
+    _close(ref, _run(calc.model, graph))
+    assert float((_forces(calc) - f0).abs().max()) < 1e-6
+
+
+@needs_mps
+def test_table_shaders_failing_for_one_convolution(monkeypatch):
+    """The table kernels compile for some convolutions and not for one: by
+    default that one keeps its exact network (warned), the others get tables, and
+    the forces match the exact model."""
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.mps import kernels as mps_fused
+    from sevenn.nn.radial_table import RadialTable
+
+    for k in (
+        'SEVENN_MPS_RADIAL_TABLE',
+        'SEVENN_DISABLE_MPS',
+        'SEVENN_MPS_RADIAL_CHUNK',
+    ):
+        monkeypatch.delenv(k, raising=False)
+    exact = SevenNetCalculator('7net-0', device='mps', radial_table=False)
+    lib, seen = mps_fused._lib, []
+
+    def second_table_shader_fails(src):
+        if 'rt_cubic' in src:
+            seen.append(1)
+            if len(seen) == 2:  # the second convolution tabulate() compiles
+                raise RuntimeError('test: table shader rejected')
+        return lib(src)
+
+    monkeypatch.setattr(mps_fused, '_lib', second_table_shader_fails)
+    with pytest.warns(UserWarning, match='1_convolution keeps its exact'):
+        calc = SevenNetCalculator('7net-0', device='mps')
+    tabulated = [
+        n
+        for n, m in calc.model._modules.items()
+        if n.endswith('_convolution') and isinstance(m.weight_nn, RadialTable)
+    ]
+    assert tabulated == [
+        '0_convolution',
+        '2_convolution',
+        '3_convolution',
+        '4_convolution',
+    ]
+    assert calc.radial_knots == 501
+    assert mps.report(calc.model)['conv_radial_table'] == 4
+    f_ex, f = _forces(exact), _forces(calc)
+    assert float((f - f_ex).abs().max()) < 1e-4 * max(1.0, float(f_ex.abs().max()))

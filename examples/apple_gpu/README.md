@@ -49,6 +49,12 @@ raises an error from those layers. The kernels index with 32-bit integers: a con
 edge below 2^31 (SevenNet-PM-M: about 493,000 edges, some 6,000 atoms of ZrO2), whatever the memory; larger graphs
 stop with an error that names `SEVENN_DISABLE_MPS=1`.
 
+These are properties of a model with its radial networks. A calculator built from a checkpoint on the Apple GPU, as
+above, replaces them by radial tables by default (`docs/source/user_guide/mps.md`, Radial tables): the tables are
+buffers fitted once, so `calc.model` has no radial-network parameters to differentiate, train or save, and its table
+kernels raise an error under `create_graph=True` in eval mode. For parameter gradients, Hessians, training from the
+calculator's model or saving it, build the calculator with `radial_table=False`.
+
 Training: in `model.train()` the convolutions keep running the fused kernels. The product is linear in each of its inputs, so
 each derivative of the backward pass is one of the same three kernels with an input swapped; written as autograd functions that
 call each other, they give derivatives to any order and keep only their inputs, as FlashTP does on NVIDIA. In force training the

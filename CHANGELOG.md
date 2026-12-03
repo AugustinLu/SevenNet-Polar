@@ -15,6 +15,23 @@ All notable changes to this project will be documented in this file.
   differed from host-buffer communication, and the LAMMPS test of this case failed; after the
   fix, 5 of 5 runs gave the host-buffer values and the test passed 6 times in 6. Time per MD
   step and peak memory unchanged on 8 nodes.
+- **Apple GPU radial tables, custom cutoffs**: a checkpoint whose XPLOR `cutoff_on` is not a
+  knot of the default 0.01 A grid now keeps the exact radial networks by default, with a
+  warning; before, it was tabulated with a warning, and the forces near `cutoff_on` were further
+  from the exact networks than the tables' usual error. `radial_knots` (and `radial_r_min`) that
+  put `cutoff_on` on a knot tabulate it; `radial_table=True` tabulates it with the warning. The
+  shipped checkpoints have `cutoff_on` on a knot and are not changed.
+- **Tables made with `kernel=True`** (upstream's CUDA-kernel path) in a model given to the
+  calculator: off CUDA they now have second derivatives in r, as the `kernel=False` tables have
+  since 0.3.5; on CUDA their kernels raise an error under `create_graph` instead of leaving
+  d2w/dr2 out.
+- **A radial-table fit that fails part way on the Apple GPU** (`sevenn.mps.table.tabulate`)
+  leaves every convolution with its radial network, its input and its denominator flag. Before,
+  the convolutions fitted first kept their tables, and the one that failed could keep its
+  denominator marked as folded while no table applied it. The calculator raised the error and
+  returned no model, so only direct callers saw this.
+- **Apple GPU**: the knot coordinates of a call (8 bytes per edge) are also dropped after a
+  forward pass that raised an error.
 
 ## [SevenNet-Polar 0.3.5] - 2026-12-02
 Radial networks as tables on the Apple GPU, for inference, by default for checkpoints.

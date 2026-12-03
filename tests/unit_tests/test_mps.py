@@ -1107,7 +1107,9 @@ def test_failed_call_leaves_no_padding_note_for_the_next_graph():
     with pytest.raises(RuntimeError, match='boom'):
         a.get_potential_energy()
     plan = calc.model._mps_plan
-    assert plan.expect_padded is not None  # the hook ran, the call failed
+    # the pre-hook padded the graph, the call failed, and the forward hook (run
+    # after a failure too) cleared the note; the padding record stays for unpad
+    assert calc.model._mps.n_real is not None and plan.expect_padded is None
     calc.model.forward = good
     b = a.copy()
     b.calc = ref

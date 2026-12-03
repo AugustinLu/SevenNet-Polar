@@ -192,7 +192,9 @@ of the exact networks. `SevenNetCalculator(..., radial_table=False)` or
 default on the Apple GPU is a 0.01 A knot step from `radial_r_min` (0 by default) to the cutoff
 (501 knots for a 5 A cutoff, 601 for 6 A; upstream uses 0.002 A), so with a cutoff and
 `radial_r_min` given in 0.01 A, an XPLOR `cutoff_on` given in 0.01 A is a knot; below
-`radial_r_min` the first cubic extrapolates. With it, forces, stress and Born charges are as
+`radial_r_min` the first cubic extrapolates. A checkpoint whose `cutoff_on` is not a knot of
+this grid keeps the exact networks by default, with a warning (since 0.3.6): pass
+`radial_knots` (and `radial_r_min`) that put it on a knot to tabulate it. With it, forces, stress and Born charges are as
 close to the float64 networks as with upstream's grid and as the float32 networks themselves
 (about 5e-6 eV/A on an M5 Pro, five models). Hessians by autograd through the tables carry the
 table's second-derivative error, up to about 1e-3 eV/A^2 (Gamma phonon frequencies within about

@@ -173,8 +173,9 @@ def _prepare(model, bucket: int) -> Dict[str, int]:
     model.__dict__['_mps'] = MpsState(report, plan, padded, cutoff)
     if padded:
         model.register_forward_pre_hook(_pad_hook)
-    # always: it also drops the knot coordinates of the call (8 bytes per edge)
-    model.register_forward_hook(_unpad_hook)
+    # always, and after a forward that raised too (always_call): it also drops
+    # the knot coordinates of the call (8 bytes per edge)
+    model.register_forward_hook(_unpad_hook, always_call=True)
     return report
 
 
@@ -190,6 +191,7 @@ def restore(model) -> None:
     ):
         for k in [k for k, h in hooks.items() if h is fn]:
             del hooks[k]
+            model._forward_hooks_always_called.pop(k, None)
     model.__dict__.pop('_mps', None)
 
 
@@ -222,6 +224,8 @@ def _unpad_hook(model, args, out):
     st = model.__dict__['_mps']
     st.plan.expect_padded = None
     st.plan.__dict__.pop('_table_coords', None)  # the knot coordinates of this call
+    if out is None:  # the forward raised: _pad_hook unpads the graph if it returns
+        return None
     n_real, st.n_real, st.padded_idx = st.n_real, None, None
     if n_real is not None:
         unpad(out, n_real)
