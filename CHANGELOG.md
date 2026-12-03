@@ -1,6 +1,21 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [SevenNet-Polar 0.3.6] - Unreleased
+
+### Fixed
+- **`e3gnn/parallel` with CUDA-aware MPI** (the 0.3.5 known issue): the forward and reverse
+  communication of the GNN messages now waits for the GPU before MPI reads a send buffer, and
+  after each unpack before the next swap's receive overwrites its buffer. Forces were slightly
+  wrong, and different from run to run, when LAMMPS exchanged ghost atoms in more than one swap
+  per direction (a subdomain narrower than the pair cutoff plus the neighbor skin, which needs a
+  non-periodic direction). The comm buffers are now sized for the messages (`x_dim` floats per
+  atom), and a failed `cudaMalloc` is an error. GH200, slab split in plane over 3 ranks
+  (2 swaps per direction): before the fix, 8 of 9 runs gave energies and stresses that
+  differed from host-buffer communication, and the LAMMPS test of this case failed; after the
+  fix, 5 of 5 runs gave the host-buffer values and the test passed 6 times in 6. Time per MD
+  step and peak memory unchanged on 8 nodes.
+
 ## [SevenNet-Polar 0.3.5] - 2026-12-02
 Radial networks as tables on the Apple GPU, for inference, by default for checkpoints.
 
