@@ -354,7 +354,7 @@ class SevenNetCalculator(Calculator):
             # SEVENN_MPS_RADIAL_CHUNK does not change this: chunking applies to what
             # is not tabulated (training, radial_table=False)
             return table.tabulate(self.model, knots, r_min)
-        if self.model is model:  # the caller's instance stays as given
+        if self.model is model:  # keep the caller's radial networks exact
             try:
                 self.model = _copy_model(self.model)
             except Exception as e:  # e.g. a TorchScript activation

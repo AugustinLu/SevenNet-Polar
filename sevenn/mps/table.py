@@ -155,7 +155,7 @@ def fused_convolution_names(model):
 def tabulate(model, knots: Optional[int], r_min: float, every: bool = False) -> int:
     """Radial tables for a model prepared on the Apple GPU (model.to('mps') done):
     for the convolutions that run the fused kernels (every=True: for all of them
-    but one whose table kernels do not compile).
+    except those whose table kernels do not compile).
     The tables are fitted in float64 on the CPU, as upstream does (MPS has no
     float64): the model leaves the Apple GPU, which undoes the switch, and comes
     back, which switches it again with the tables. Returns the knots, or 0 when

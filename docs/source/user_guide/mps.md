@@ -79,16 +79,17 @@ files; per-atom stress is not available.
 
 ## Performance
 
-ZrO2 cells (the 12-atom cell repeated, rattled), MacBook Pro M5 Pro (48 GB), PyTorch 2.14.1, 24 GB
-limit on process memory. Columns by version: e3nn on the GPU is the reference code (0.2, or any
-version with `SEVENN_DISABLE_MPS=1`); 0.3 to 0.3.3 run the same kernels at the same speed (0.3.1
-fixed an NVIDIA pair style, 0.3.2 padded training batches, 0.3.3 moved the code into one
-subpackage), measured with 0.3.3. The 0.3.5 column (its default radial tables) is a run of 2 December,
-averaged over three runs, in which the 0.3.4 release, measured alongside, was 1.1-1.5x slower at 96
-to 768 atoms; at 1,500 atoms it is one run of 3 calls after 1 warm-up call.
+ZrO2 cells (the 12-atom cell repeated, rattled), MacBook Pro M5 Pro (48 GB), PyTorch 2.14.1, 24
+GB limit on process memory. Columns by version: e3nn on the GPU is the reference code (0.2, or
+any version with `SEVENN_DISABLE_MPS=1`); 0.3 to 0.3.3 run the same kernels at the same speed
+(0.3.1 fixed an NVIDIA pair style, 0.3.2 padded training batches, 0.3.3 moved the code into one
+subpackage), measured with 0.3.3. The 0.3.5 column (its default radial tables) is from 2
+December, averaged over three runs (at 1,500 atoms one run of 3 calls after 1 warm-up call); in
+the same runs the 0.3.4 release was 1.1-1.5x slower at 96 to 768 atoms (one run at 324 atoms).
 
-Energy, forces and stress per ASE call (ms): the median of 10 calls after 3 warm-up calls, averaged
-over two runs on the GPU; one run on the CPU. 7net-omni uses its `mpa` modality.
+Energy, forces and stress per ASE call (ms): the median of 10 calls after 3 warm-up calls; the
+columns before 0.3.5 averaged over two runs on the GPU, one run on the CPU. 7net-omni uses its
+`mpa` modality.
 
 | Model, atoms | CPU | e3nn on GPU | 0.3 to 0.3.3 | 0.3.4 | 0.3.5 |
 |---|---|---|---|---|---|
@@ -154,9 +155,9 @@ of SevenNet-PM-S and 7net-0 on this machine.
 | 7net-omni | < 96 | < 96 | 96 |
 | SevenNet-PM-S | < 96 | 324 | 6,144 |
 
-NVE molecular dynamics at 324 atoms (ASE velocity Verlet, 1 fs, 300 steps, one run): SevenNet-PM-S
-61.3 ms per step with 0.3.4 and 45.0 ms with 0.3.5 (1.9 ns per day), 7net-0 46.2 and 31.5 ms (2.7 ns
-per day).
+NVE molecular dynamics at 324 atoms (ASE velocity Verlet, 1 fs, 300 steps after 20 warm-up
+steps, one run): SevenNet-PM-S 61.3 ms per step with 0.3.4 and 45.0 ms with 0.3.5 (1.9 ns per
+day), 7net-0 46.2 and 31.5 ms (2.7 ns per day).
 
 ## Chunked radial weights (larger systems)
 
@@ -195,11 +196,11 @@ default on the Apple GPU is a 0.01 A knot step from `radial_r_min` (0 by default
 close to the float64 networks as with upstream's grid and as the float32 networks themselves
 (about 5e-6 eV/A on an M5 Pro, five models). Hessians by autograd through the tables carry the
 table's second-derivative error, up to about 1e-3 eV/A^2 (Gamma phonon frequencies within about
-1e-3 THz): for them, build the calculator with `radial_table=False` and put its model in train
-mode (see Limits), or use `radial_knots` for a 0.002 A step (3,001 knots for a 6 A cutoff,
-2-3e-5 eV/A^2, as the float32 networks). Tables are for inference: `sevenn train` never uses
-them, but in a calculator's model they replace the radial networks, in train mode too; build the
-calculator with `radial_table=False` to train from its model or save it.
+1e-3 THz): for them, build the calculator with `radial_table=False`, or with `radial_knots` for
+a 0.002 A step (3,001 knots for a 6 A cutoff, 2-3e-5 eV/A^2, as the float32 networks); on the
+Apple GPU, put its model in train mode as well (see Limits). Tables are for inference: `sevenn
+train` never uses them, but in a calculator's model they replace the radial networks, in train
+mode too; build the calculator with `radial_table=False` to train from its model or save it.
 `SEVENN_MPS_RADIAL_CHUNK` (chunked radial weights, eval mode only) and the tables go together:
 chunking applies to the convolutions that are not tabulated.
 
@@ -209,6 +210,6 @@ chunking applies to the convolutions that are not tabulated.
   self-connection layers treat their weights as constants (forces, stress and training are complete; for other parameter
   gradients use train mode or the CPU).
 - Radial tables: the table kernels give first derivatives only and refuse `create_graph` (see
-  Radial tables).
+  Radial tables). For second derivatives such as autograd Hessians, put the model in train mode.
 - 32-bit indices: a graph above about 2^31 elements per kernel buffer is refused.
 - Autocast keeps the reference code.

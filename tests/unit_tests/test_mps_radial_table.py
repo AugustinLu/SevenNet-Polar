@@ -436,6 +436,7 @@ def test_calculator_tables_have_second_derivatives_on_every_device():
     )
     tables = [m for m in calc.model.modules() if isinstance(m, RadialTable)]
     assert len(tables) == 3 and all(type(m) is RadialTableD2 for m in tables)
+    assert not any(m.training for m in tables)  # the calculator is in eval mode
 
 
 def test_invalid_variable_is_ignored_when_the_argument_decides(monkeypatch):
