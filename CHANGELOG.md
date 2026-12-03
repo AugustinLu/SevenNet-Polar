@@ -12,9 +12,9 @@ Fixes: `e3gnn/parallel` with CUDA-aware MPI, and safety fixes for the radial tab
   per direction (a subdomain narrower than the pair cutoff plus the neighbor skin, which needs a
   non-periodic direction). The comm buffers are now sized for the messages (`x_dim` floats per
   atom), and a failed `cudaMalloc` is an error. GH200, slab split in plane over 3 ranks
-  (2 swaps per direction): before the fix, 8 of 9 runs gave energies and stresses that
-  differed from host-buffer communication, and the LAMMPS test of this case failed; after the
-  fix, 5 of 5 runs gave the host-buffer values and the test passed 6 times in 6. Time per MD
+  (2 swaps per direction): before the fix, with the pair styles of 0.3.3 and 0.3.4/0.3.5, 10 of
+  11 runs gave forces off by 1.6-2.4e-4 eV/A on 7 to 22 atoms; after the fix, 5 of 5 runs were
+  within 3e-7 eV/A of ASE, and the LAMMPS test of this case passed 6 times in 6. Time per MD
   step and peak memory unchanged on 8 nodes.
 - **Apple GPU radial tables, custom cutoffs**: a checkpoint whose XPLOR `cutoff_on` is not a
   knot of the default 0.01 A grid now keeps the exact radial networks by default, with a
