@@ -17,6 +17,7 @@ from typing import Optional
 import torch
 
 import sevenn._keys as KEY
+from sevenn.nn.radial_table import RadialTable
 
 
 def _is_edge_key(key: str) -> bool:
@@ -105,10 +106,13 @@ def _padding_is_safe(model, cutoff: float, all_fused: bool) -> bool:
         return False
     data = model._modules['edge_embedding']({KEY.EDGE_VEC: vec})
     emb = data[KEY.EDGE_EMBEDDING]
+    # a radial table (upstream's RadialTable, input r) is not exactly zero at the
+    # cutoff, but the fused kernels never read the weights of pad edges
     tensors = [emb] + [
-        m.weight_nn(emb)
+        m.weight_nn(data[getattr(m, 'key_weight_input', KEY.EDGE_EMBEDDING)])
         for m in model.modules()
         if getattr(m, 'weight_nn', None) is not None
+        and not (all_fused and isinstance(m.weight_nn, RadialTable))
     ]
     for t in tensors:
         if float(t.detach().abs().max()) != 0.0:

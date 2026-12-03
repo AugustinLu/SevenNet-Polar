@@ -1,6 +1,67 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [SevenNet-Polar 0.3.5] - 2026-12-02
+Radial networks as tables on the Apple GPU, for inference, by default for checkpoints.
+
+### Added
+- **Upstream SevenNet's tabulated radial networks**, `sevenn/nn/radial_table.py`, included
+  unchanged from MDIL-SNU/SevenNet `main` (Yutack Park, Jinmu You), with its two constants and
+  the convolution's `denominator_folded`: each radial network, with the convolution denominator
+  folded in, fitted in float64 to a cubic Hermite table over r. `SevenNetCalculator` takes
+  upstream's arguments `radial_table`, `radial_knots` and `radial_r_min`.
+- **Apple GPU: the fused convolution kernels read the tables** (`sevenn/mps/table.py`): one
+  16-byte row of cubic coefficients per weight, interpolated in the kernel; the backward kernel
+  contracts dE/dw with dw/dr, as upstream's CUDA kernels do. No radial network, no per-edge
+  weights and no weight gradient in calculator calls, MD and LAMMPS. On by default for a
+  checkpoint (name or path) on the Apple GPU; `radial_table=False` or
+  `SEVENN_MPS_RADIAL_TABLE=off` keeps the exact networks, `SEVENN_MPS_RADIAL_TABLE=<knots>` sets
+  the knots. Knots every 0.01 A from `radial_r_min` (0 by default) to the cutoff (501 for a 5 A
+  cutoff, 601 for 6 A; upstream: 0.002 A), so an XPLOR r_on given in 0.01 A is a knot when the
+  cutoff and `radial_r_min` are too; forces, stress and Born charges are as close to the float64
+  networks as with upstream's grid. Eval mode and first derivatives. `sevenn train` never uses
+  tables; in a calculator's model the tables replace the radial networks, in train mode too, so
+  build it with `radial_table=False` to train from it or save it. Hessians by autograd through
+  the tables are within about 1e-3 eV/A^2 at this grid: use `radial_table=False` (or a 0.002 A
+  grid through `radial_knots`) for them, in train mode on the Apple GPU. M5 Pro, ZrO2, against
+  the 0.3.4 release in the same run: ASE step 1.1-1.5x faster (96 to 768 atoms); MD 1.4-1.5x at
+  768 atoms (SevenNet-PM-S, 7net-0, 7net-omni) and 1.6x at 2,592 atoms (SevenNet-PM-S), with MPS
+  memory at the end of MD at 768 atoms down from 2.2-2.3 to 0.2 GB (7net-omni: 8.8 to 2.2 GB);
+  at 6,144 atoms 2.1x faster than 0.3.4 with chunked radial weights (SevenNet-PM-S). Largest
+  force call within 24 GB: SevenNet-PM-S 58,956 atoms (0.3.4 chunked: 20,736), 7net-0 69,984
+  (26,364), 7net-omni 12,000 (2,592). Mac mini M2 (8 GB): SevenNet-PM-S and 7net-0 up to 6,144
+  atoms within 5 GB (0.3.4: 324 and 768), and 7net-omni at 96 atoms (0.3.4: none); the user
+  guide has both machines. Forces agree with the CPU to 1e-5 eV/A, as the exact networks do.
+- `sevenn/nn/radial_table_d2.py`: upstream's tables with second derivatives in r (below).
+
+### Changed
+- **Apple GPU results move slightly by default:** with the tables, forces stay within about
+  1e-5 eV/A of the exact networks; `radial_table=False` or `SEVENN_MPS_RADIAL_TABLE=off` runs the
+  0.3.4 code. CPU and CUDA keep the exact networks unless `radial_table=True`, and so does a
+  model instance given to the calculator.
+- **Tables and chunking go together.** `SEVENN_MPS_RADIAL_CHUNK` does not turn the default
+  tables off: tabulated convolutions have no per-edge weights to chunk, and chunking applies to
+  the exact networks of the other convolutions in eval mode (`radial_table=False`, a model
+  instance, a convolution whose table kernels do not compile). `sevenn train` keeps the exact
+  networks, unchunked (chunking is eval mode only).
+
+### Fixed
+- **Second derivatives of the tables.** Upstream's table code treats t as a constant in its
+  backward, so under `create_graph` d2w/dr2 is missing without an error. The calculator converts
+  the tables of its model, on every device, to `RadialTableD2`, the same module with a backward
+  that is differentiable in r; upstream's CUDA-kernel tables (`kernel=True`) of a model
+  tabulated before it reaches the calculator keep their first-order backward. The Metal table
+  kernels have first derivatives only and raise an error under `create_graph`.
+
+### Known issues
+- **`e3gnn/parallel` with CUDA-aware MPI** can give slightly wrong forces that change from run to
+  run in a box with a non-periodic direction (a slab, for example) when a subdomain is narrower
+  than the pair cutoff plus the neighbor skin, so that LAMMPS exchanges ghost atoms in more than
+  one swap per direction. Larger subdomains are not affected. The communication code involved
+  comes from upstream SevenNet. Workarounds: `OFF_E3GNN_PARALLEL_CUDA_MPI=1` (communication
+  through host buffers), or a neighbor skin small enough that the cutoff plus the skin fits in one
+  subdomain.
+
 ## [SevenNet-Polar 0.3.4] - 2026-12-02
 A performance release: faster Apple GPU kernels, larger systems on the Apple GPU as an option, and
 faster force and virial sums in the multi-GPU LAMMPS pair style. Results agree with e3nn to

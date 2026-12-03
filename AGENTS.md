@@ -51,7 +51,8 @@ The path printed must be this checkout. Run the check from outside the checkout:
 - Second derivatives (Hessians by autograd) need the model in train mode: in eval mode the force head frees
   its graph, on every device, and the calculator gives first derivatives only. Call `model.train()` and
   differentiate the predicted energy. On the Apple GPU the fused kernels of eval mode also raise an error
-  under `create_graph`.
+  under `create_graph`, and the default radial tables add up to about 1e-3 eV/Å² to a Hessian: build the
+  calculator with `radial_table=False` for Hessians (`docs/source/user_guide/mps.md`, Radial tables).
 
 ## Devices
 
@@ -62,8 +63,13 @@ The path printed must be this checkout. Run the check from outside the checkout:
   precision, not bit for bit. `SEVENN_DISABLE_MPS=1` with `device='mps'` keeps the reference e3nn code on the
   GPU, for cross-checks; with `device='auto'` it selects the CPU instead. `PYTORCH_ENABLE_MPS_FALLBACK=1` lets
   PyTorch run operations on the CPU silently; leave it unset when measuring speed.
+- Radial tables are on by default for a calculator built from a checkpoint on the Apple GPU (forces measured
+  within about 1e-5 eV/Å of the exact networks). `radial_table=False` or `SEVENN_MPS_RADIAL_TABLE=off` keeps
+  the exact networks. The tables rewrite `calc.model`: build the calculator with `radial_table=False` before
+  saving that model or training from it.
 - `SEVENN_MPS_RADIAL_CHUNK=on` or `=auto` (eval mode only) trades speed for memory in large systems. A number
-  is a chunk size in edges, so `=1` is not "on". See `docs/source/user_guide/mps.md`.
+  is a chunk size in edges, so `=1` is not "on". It applies only to convolutions without a radial table; with
+  the default tables it changes nothing.
 - GPU memory on a Mac is the system's memory: a large system can make the whole machine swap. Grow sizes step
   by step, and cap PyTorch with `PYTORCH_MPS_HIGH_WATERMARK_RATIO` (with a low watermark below it), set before
   importing torch and never 0: see `examples/apple_gpu/_common.py`.
@@ -73,11 +79,12 @@ The path printed must be this checkout. Run the check from outside the checkout:
 
 - Where things are: `sevenn/model_build.py` (model assembly, polar heads), `sevenn/nn/` (layers),
   `sevenn/train/`, `sevenn/calculator.py`, `sevenn/pair_e3gnn/` (LAMMPS, C++ and CUDA), `sevenn/mps/` (Apple
-  GPU code: kernel generation, fused modules, edge padding, radial networks, chunked radial weights, the Mac
-  LAMMPS pair style).
+  GPU code: kernel generation, fused modules, edge padding, radial networks, chunked radial weights, radial
+  tables, the Mac LAMMPS pair style).
 - The Apple GPU path is switched on by `model.to('mps')` and off by moving the model away. Keep kernels,
-  padding in `sevenn/mps/`; outside it there are only small hooks (`sevenn.util.auto_device`,
-  `AtomGraphSequential._apply`, the route in `sevenn patch_lammps`). Add no more.
+  padding and tables in `sevenn/mps/`; outside it there are only small hooks (`sevenn.util.auto_device`,
+  `AtomGraphSequential._apply`, the route in `sevenn patch_lammps`, and the calculator's table setup). Add no
+  more.
 - Tests: `pytest tests/unit_tests`. On a fresh checkout `tests/unit_tests/test_pretrained.py` downloads five
   checkpoints, about 710 MB: ask first, or add `--ignore=tests/unit_tests/test_pretrained.py`. Apple GPU tests
   skip where there is no Apple GPU, and CUDA-only tests skip without CUDA: a skip is not a pass, so run

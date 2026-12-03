@@ -60,6 +60,8 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from e3nn.nn import FullyConnectedNet
 
+from sevenn.nn.radial_table import RadialTable
+
 from .kernels import EdgePlan, _uvu_adj_x, _uvu_adj_yw, _uvu_fwd
 from .modules import FusedConvolution
 from .radial import (
@@ -443,7 +445,9 @@ class ChunkedConvolution(FusedConvolution):
             out = _ChunkedUvu.apply(
                 x, data[self.key_filter], h, W, self._kernels, plans, _grad_node(W)
             )
-        data[self.key_x] = out.div(self.denominator)
+        if not getattr(self, 'denominator_folded', False):
+            out = out.div(self.denominator)
+        data[self.key_x] = out
         return data
 
 
@@ -459,6 +463,8 @@ def chunk_convolutions(model, chunk: int) -> int:
     n = 0
     for m in model.modules():
         if type(m) is FusedConvolution:
+            if isinstance(m.weight_nn, RadialTable):  # a table: nothing to chunk
+                continue
             if not isinstance(m.weight_nn, (FusedRadial, FullyConnectedNet)):
                 warnings.warn(
                     'convolution keeps unchunked radial weights: unknown radial '
