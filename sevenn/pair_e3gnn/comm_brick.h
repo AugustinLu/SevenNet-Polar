@@ -51,6 +51,7 @@ public:
   // patched from SevenNet //
   void forward_comm(class PairE3GNNParallel *);
   void reverse_comm(class PairE3GNNParallel *);
+  void gnn_buffers(class PairE3GNNParallel *, float *&, float *&);
   // patched from SevenNet //
 
 protected:
