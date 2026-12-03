@@ -1,7 +1,8 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
-## [SevenNet-Polar 0.3.6] - Unreleased
+## [SevenNet-Polar 0.3.6] - 2026-12-03
+Fixes: `e3gnn/parallel` with CUDA-aware MPI, and safety fixes for the radial tables.
 
 ### Fixed
 - **`e3gnn/parallel` with CUDA-aware MPI** (the 0.3.5 known issue): the forward and reverse

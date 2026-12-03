@@ -30,7 +30,7 @@ lists; moving it away (`model.to('cpu')`) undoes it. The model object is changed
 The 0.3 options (`mps_opt`, `mps_edge_bucket`, `SEVENNET_MPS_OPT`, `--enable_mps`) are gone in 0.3.3.
 
 A model built with cuEquivariance, FlashTP or OpenEquivariance cannot move to the Apple GPU (error). The fused
-kernels need `torch.mps.compile_shader`, public from PyTorch 2.7; 0.3.5 is tested on PyTorch 2.14 and 2.15 (SevenNet-Polar
+kernels need `torch.mps.compile_shader`, public from PyTorch 2.7; 0.3.6 is tested on PyTorch 2.14 and 2.15 (SevenNet-Polar
 0.3 on 2.10 to 2.15; on 2.7 to 2.9 it ran checkpoints, but a model on the GPU could not be deep-copied). PyTorch 2.6, or
 weights other than float32, run the reference code on the GPU with a warning. Before PyTorch 2.6 the GPU cannot run SevenNet at all (no `scatter_reduce` on MPS), so the move stops with an
 error. A module the kernels do not cover (a uvu path whose input and output multiplicities differ, a gate activation
