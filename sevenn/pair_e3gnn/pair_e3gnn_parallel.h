@@ -38,7 +38,7 @@ private:
   // for communication
   // Most of these variables for communication is temporary and valid for only
   // one MD step.
-  int x_dim; // to determine per atom data size
+  int x_dim = 0; // to determine per atom data size (0 until the first layer)
   int graph_size;
   torch::Tensor x_comm; // x_local + x_ghost + x_comm_extra
 
@@ -98,6 +98,7 @@ public:
   int get_x_dim();
   bool use_cuda_mpi_();
   bool is_comm_preprocess_done();
+  void gather_to_mpi_buffer(float *buf, int n, const torch::Tensor &idx);
   void notify_proc_ids(const int *sendproc, const int *recvproc);
 
   int world_rank;
@@ -111,12 +112,12 @@ private:
 
   float *buf_send_device = nullptr;
   float *buf_recv_device = nullptr;
-  int send_buf_size = 0;
-  int recv_buf_size = 0;
+  size_t buf_size = 0; // floats, each buffer
 
 public:
   static DeviceBuffManager &getInstance();
-  void get_buffer(int, int, float *&, float *&);
+  // send and receive buffers of at least n floats each; false if cudaMalloc fails
+  bool get_buffer(size_t n, float *&, float *&);
 
   ~DeviceBuffManager();
 };

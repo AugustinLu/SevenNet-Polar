@@ -565,15 +565,15 @@ def _table_conv(x, y, r, table: RadialTable, K, plan):
     """The fused convolution with its weights interpolated from upstream's radial
     table inside the kernels (eval): no per-edge weights, no radial network. The
     knot interval and t of each edge are shared by the convolutions of a call
-    through the model's edge plan (one per model, no process-wide state). The plan
-    keeps a weak reference to r, so it holds no autograd graph and the model stays
-    deep-copyable."""
+    through the cache of the graph's EdgeCsr (no state shared with other graphs).
+    The cache keeps a weak reference to r, so it holds no autograd graph and the
+    model stays deep-copyable."""
     tab = _table_rows(table)
     key = (float(table.r0), float(table.inv_h), tab.shape[0])
-    c = plan.__dict__.get('_table_coords')
+    c = plan.cache.get('table_coords')
     if not (c is not None and c[0]() is r and c[1] == r._version and c[2] == key):
         c = (weakref.ref(r), r._version, key, *table_coords(r, *key))
-        plan.__dict__['_table_coords'] = c
+        plan.cache['table_coords'] = c
     return TableUvu.apply(x, y, r, tab, c[3], c[4], key[1], K, plan)
 
 
@@ -873,7 +873,7 @@ def _drop(m, *names) -> None:
 def disable(model) -> None:
     plan = model.__dict__.get('_mps_plan')
     if plan is not None:
-        plan.__dict__.pop('_table_coords', None)
+        plan.drop_caches()
     for m in model.modules():
         if isinstance(m, RadialTable):
             m.__dict__.pop('_mps_rows', None)

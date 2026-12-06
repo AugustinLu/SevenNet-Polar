@@ -1,6 +1,50 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [SevenNet-Polar 0.3.6] - 2026-12-06
+Fixes: `e3gnn/parallel` with CUDA-aware MPI, Apple GPU calls sharing one model, and safety fixes
+for the radial tables.
+
+### Fixed
+- **`e3gnn/parallel` with CUDA-aware MPI** (the 0.3.5 known issue): the forward and reverse
+  communication of the GNN messages now waits for the GPU before MPI reads a send buffer, and
+  after each unpack before the next swap's receive overwrites its buffer. Forces were slightly
+  wrong, and different from run to run, when LAMMPS exchanged ghost atoms in more than one swap
+  per direction (a subdomain narrower than the pair cutoff plus the neighbor skin, which needs a
+  non-periodic direction). The comm buffers are now sized for the messages (`x_dim` floats per
+  atom), and a failed `cudaMalloc` is an error. GH200, slab split in plane over 3 ranks
+  (2 swaps per direction): before the fix, with the pair styles of 0.3.3 and 0.3.4/0.3.5, 10 of
+  11 runs gave forces off by 1.6-2.4e-4 eV/A on 7 to 22 of 256 atoms; after the fix, 5 of 5
+  runs were within 3e-7 eV/A of ASE, and the LAMMPS test of this case passed 6 times in 6.
+  Time per MD step and rank-0 peak memory unchanged on 8 nodes.
+- **Apple GPU radial tables, custom cutoffs**: a checkpoint whose XPLOR `cutoff_on` is not a
+  knot of the default 0.01 A grid now keeps the exact radial networks by default, with a
+  warning; before, it was tabulated with a warning, and the forces near `cutoff_on` were further
+  from the exact networks than the tables' usual error. `radial_knots` (and `radial_r_min`) that
+  put `cutoff_on` on a knot tabulate it; `radial_table=True` tabulates it with the warning. The
+  shipped checkpoints have `cutoff_on` on a knot and are not changed.
+- **Tables made with `kernel=True`** (upstream's CUDA-kernel path) in a model given to the
+  calculator: off CUDA they now have second derivatives in r, as the `kernel=False` tables have
+  since 0.3.5; on CUDA their kernels raise an error under `create_graph` instead of leaving
+  d2w/dr2 out.
+- **A radial-table fit that fails part way on the Apple GPU** (`sevenn.mps.table.tabulate`)
+  leaves every convolution with its radial network, its input and its denominator flag. Before,
+  the convolutions fitted first kept their tables, and the one that failed could keep its
+  denominator marked as folded while no table applied it. The calculator raised the error and
+  returned no model, so only direct callers saw this.
+- **Apple GPU**: the knot coordinates of a call (8 bytes per edge) are also dropped after a
+  forward pass that raised an error.
+- **Apple GPU, a call made while another runs on the same prepared model** (for example from a
+  forward hook): the edge plan a forward pass gets (the sorted edge list its convolutions
+  share) is now built once and never changed, and the count of pad edges travels with the
+  padded edge list instead of being kept on the model; the chunk plans and the
+  `SEVENN_MPS_RADIAL_CHUNK=auto` budget belong to each call too. Before, the inner call
+  rebuilt the plan in place, and the outer call's next convolution used the inner call's edges
+  when the atom and padded edge counts were the same: wrong energy, forces and stress, with no
+  error. One call after another, as in MD and the calculator, was not affected. A forward pass
+  that raises now also gives the caller's graph back without its pad edges, and a prepared
+  model pickled by 0.3.5 loads with an empty edge plan.
+
 ## [SevenNet-Polar 0.3.5] - 2026-12-02
 Radial networks as tables on the Apple GPU, for inference, by default for checkpoints.
 

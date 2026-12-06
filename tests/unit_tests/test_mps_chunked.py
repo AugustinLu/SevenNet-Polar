@@ -11,7 +11,7 @@ def test_chunked_function_equals_the_fused_convolution(chunk):
     """Values and first derivatives to x, y, h and W against FusedUvu(x, y, h W) on
     one plan."""
     from sevenn.mps import chunked as mps_chunked
-    from sevenn.mps.kernels import EdgePlan, FusedUvu
+    from sevenn.mps.kernels import EdgeCsr, EdgePlan, FusedUvu
 
     _, K, _, _, _, _ = _fused_convolution()
     torch.manual_seed(3)
@@ -24,8 +24,7 @@ def test_chunked_function_equals_the_fused_convolution(chunk):
     gout = torch.randn(N, K.nout, device='mps')
     ref = FusedUvu.apply(x, y, h @ W, K, EdgePlan().get(idx, N))
     g_ref = torch.autograd.grad(ref, (x, y, h, W), gout)
-    mps_chunked._plans.clear()
-    plans = mps_chunked._chunk_plans(idx, N, E, chunk, K)
+    plans = mps_chunked._chunk_plans(idx, EdgeCsr(idx, N), N, E, chunk, K)
     assert len(plans) == -(-E // chunk)
     out = mps_chunked._ChunkedUvu.apply(
         x, y, h, W, K, plans, mps_chunked._grad_node(W)
@@ -136,6 +135,13 @@ def test_chunked_calculator_equals_the_unchunked_calculator(monkeypatch):
         'SEVENN_MPS_RADIAL_KEEP', '0'
     )  # auto: every convolution chunked, in chunks of 100 edges
     monkeypatch.setenv('SEVENN_MPS_RADIAL_CHUNK_BUDGET', '0')
+    seen = []  # the chunk plans of each call (dropped from the graph's cache after)
+    real_chunk_plans = mps_chunked._chunk_plans
+    monkeypatch.setattr(
+        mps_chunked,
+        '_chunk_plans',
+        lambda *a: seen.append(real_chunk_plans(*a)) or seen[-1],
+    )
     for env in ('', '100', 'auto'):
         monkeypatch.setenv('SEVENN_MPS_RADIAL_CHUNK', env)
         calc = SevenNetCalculator(
@@ -156,8 +162,9 @@ def test_chunked_calculator_equals_the_unchunked_calculator(monkeypatch):
         )
         assert n == (3 if env else 0)
         if env:  # the chunks end at the last real edge, before the pad edges
-            plan = calc.model._mps_plan
-            assert mps_chunked._plans[100][-1][1] == plan.num_real < plan.num_edges
+            plan = calc.model._mps_plan.last
+            assert seen[-1][-1][1] == plan.num_real < plan.num_edges
+            assert not plan.cache  # dropped after the call
     _close(res[0], res[1])
     _close(res[0], res[2])
 
@@ -174,7 +181,7 @@ def test_whole_network_chunks_equal_the_plain_network(chunk, fused_radial):
 
     from sevenn.mps import chunked as mps_chunked
     from sevenn.mps import radial as mps_radial
-    from sevenn.mps.kernels import EdgePlan, FusedUvu
+    from sevenn.mps.kernels import EdgeCsr, EdgePlan, FusedUvu
 
     _, K, _, _, _, _ = _fused_convolution()
     torch.manual_seed(4)
@@ -191,8 +198,7 @@ def test_whole_network_chunks_equal_the_plain_network(chunk, fused_radial):
     params = list(net.parameters())
     ref = FusedUvu.apply(x, y, net(basis), K, EdgePlan().get(idx, N))
     g_ref = torch.autograd.grad(ref, [x, y, basis] + params, gout)
-    mps_chunked._plans.clear()
-    plans = mps_chunked._chunk_plans(idx, N, E, chunk, K)
+    plans = mps_chunked._chunk_plans(idx, EdgeCsr(idx, N), N, E, chunk, K)
     Ws, cs = mps_chunked.radial_layers(net)
     out = mps_chunked._ChunkedUvuNet.apply(
         x, y, basis, K, plans, cs, [mps_radial._grad_node(W) for W in Ws], *Ws
@@ -345,15 +351,11 @@ def test_chunk_plans_check_the_32_bit_limit_of_every_convolution():
     idx = torch.zeros(2, 10, dtype=torch.int64)
     small = SimpleNamespace(yrows=1, ny=1, nw=8, nx=8, nout=8)
     wide = SimpleNamespace(yrows=1, ny=1, nw=2**31 // 5 + 1, nx=8, nout=8)
-    mps_chunked._plans.clear()
-    mps_chunked._plans['graph'] = (idx, idx._version, 4, 10)
-    mps_chunked._plans[5] = [
-        'cached'
-    ]  # plans of this graph and chunk size, as built by an earlier convolution
-    assert mps_chunked._chunk_plans(idx, 4, 10, 5, small) == ['cached']
+    # plans of this graph and chunk size, as built by an earlier convolution
+    csr = SimpleNamespace(cache={('chunks', 5, 10): ['cached']})
+    assert mps_chunked._chunk_plans(idx, csr, 4, 10, 5, small) == ['cached']
     with pytest.raises(RuntimeError, match='32-bit'):
-        mps_chunked._chunk_plans(idx, 4, 10, 5, wide)
-    mps_chunked._plans.clear()
+        mps_chunked._chunk_plans(idx, csr, 4, 10, 5, wide)
 
 
 @needs_mps
@@ -364,6 +366,7 @@ def test_whole_network_chunks_refuse_create_graph():
 
     from sevenn.mps import chunked as mps_chunked
     from sevenn.mps import radial as mps_radial
+    from sevenn.mps.kernels import EdgeCsr
 
     _, K, _, _, _, _ = _fused_convolution()
     N, E = 6, 37
@@ -372,8 +375,7 @@ def test_whole_network_chunks_refuse_create_graph():
     x = torch.randn(N, K.nx, device='mps', requires_grad=True)
     y = torch.randn(E, K.ny, device='mps')
     basis = torch.randn(E, 8, device='mps')
-    mps_chunked._plans.clear()
-    plans = mps_chunked._chunk_plans(idx, N, E, 7, K)
+    plans = mps_chunked._chunk_plans(idx, EdgeCsr(idx, N), N, E, 7, K)
     Ws, cs = mps_chunked.radial_layers(net)
     out = mps_chunked._ChunkedUvuNet.apply(
         x, y, basis, K, plans, cs, [mps_radial._grad_node(W) for W in Ws], *Ws
@@ -408,7 +410,7 @@ def test_auto_budget_counts_the_pad_edges(monkeypatch):
     a = at.copy()
     a.calc = calc
     ref = a.get_forces().copy()
-    plan = calc.model._mps_plan
+    plan = calc.model._mps_plan.last
     assert plan.num_real < plan.num_edges
     first = mps_chunked._bytes_per_edge(convs[0].weight_nn)
     monkeypatch.setattr(
@@ -424,4 +426,65 @@ def test_auto_budget_counts_the_pad_edges(monkeypatch):
     assert len(calls) == len(
         convs
     )  # the first convolution does not fit with its pad edges: all chunked
+    _close({'f': torch.tensor(ref)}, {'f': torch.tensor(out)})
+
+
+@needs_mps
+def test_auto_budget_belongs_to_each_call(monkeypatch):
+    """A call made inside another (here an empty graph, from a hook before the
+    second convolution) starts its own budget and leaves the outer call's alone:
+    the outer call still chunks its second and third convolutions. A process-wide
+    budget, refilled by the inner call, would let the second one run unchunked."""
+    from ase import Atoms
+    from ase.build import bulk
+    from test_mps import _build, _config
+
+    import sevenn.train.dataload as dl
+    from sevenn.atom_graph_data import AtomGraphData
+    from sevenn.calculator import SevenNetCalculator
+    from sevenn.mps import chunked as mps_chunked
+
+    at = bulk('NaCl', 'rocksalt', a=5.63) * (2, 2, 2)
+    at.rattle(0.1, seed=4)
+    monkeypatch.setenv('SEVENN_MPS_RADIAL_CHUNK', 'auto')
+    calc = SevenNetCalculator(
+        _build(_config()), file_type='model_instance', device='mps'
+    )
+    convs = [
+        m
+        for m in calc.model.modules()
+        if isinstance(m, mps_chunked.ChunkedConvolution)
+    ]
+    monkeypatch.setattr(mps_chunked, 'keep_budget', lambda: 10**12)
+    a = at.copy()
+    a.calc = calc
+    ref = a.get_forces().copy()
+    n_edges = calc.model._mps_plan.last.num_edges
+    kept = [mps_chunked._bytes_per_edge(c.weight_nn) * n_edges for c in convs]
+    assert len(kept) == 3 and kept[0] < kept[1] < kept[2]
+    # the first convolution fits, then too little is left for the other two; a
+    # budget refilled before the second one would hold the second one
+    monkeypatch.setattr(mps_chunked, 'keep_budget', lambda: kept[1])
+    monkeypatch.setattr(mps_chunked, 'MIN_AUTO_CHUNK', 50)
+    far = Atoms('NaCl', positions=[[0, 0, 0], [15, 15, 15]], cell=[30] * 3, pbc=True)
+    empty = AtomGraphData.from_numpy_dict(dl.unlabeled_atoms_to_graph(far, 4.0))
+    assert empty['edge_index'].shape[1] == 0
+    inner = []
+
+    def nested(module, args):
+        if not inner:
+            inner.append(None)  # once: the inner call passes this hook too
+            inner[0] = calc.model(empty.clone().to('mps'))
+
+    handle = convs[1].register_forward_pre_hook(nested)
+    calls = []
+    _spy_chunked(monkeypatch, calls)
+    calc.reset()
+    try:
+        a = at.copy()
+        a.calc = calc
+        out = a.get_forces()
+    finally:
+        handle.remove()
+    assert inner[0] is not None and len(calls) == 2
     _close({'f': torch.tensor(ref)}, {'f': torch.tensor(out)})

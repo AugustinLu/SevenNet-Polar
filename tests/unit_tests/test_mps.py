@@ -177,15 +177,16 @@ def test_pad_shapes_noop_and_unpad():
             dl.unlabeled_atoms_to_graph(bulk('NaCl', 'rocksalt', a=5.63), 4.0)
         )
 
-    plan = SimpleNamespace(expect_padded=None)
+    from sevenn.mps.kernels import real_edges
+
     g = graph()
     n = g[KEY.EDGE_IDX].shape[1]
     for bucket in (0, 1, n):
-        assert pad(g, 4.0, bucket, plan) is None and g[KEY.EDGE_IDX].shape[1] == n
-    assert plan.expect_padded is None
-    assert pad(g, 4.0, n + 7, plan) == n
+        assert pad(g, 4.0, bucket) is None and g[KEY.EDGE_IDX].shape[1] == n
+    assert real_edges(g[KEY.EDGE_IDX]) is None
+    assert pad(g, 4.0, n + 7) == n
     assert g[KEY.EDGE_IDX].shape[1] == n + 7 and g[KEY.EDGE_VEC].shape[0] == n + 7
-    assert plan.expect_padded == (n, n + 7)
+    assert real_edges(g[KEY.EDGE_IDX]) == n  # noted on the padded tensor
     assert bool((g[KEY.EDGE_IDX][:, n:] == 0).all())
     assert bool((g[KEY.EDGE_VEC][n:, 0] == 4.0).all())
     ref = graph()
@@ -454,7 +455,7 @@ def test_kernels_mixed_derivatives_through_noncontiguous_inputs(tp_fn):
 
 @needs_mps
 def test_kernels_with_unequal_multiplicities_equal_e3nn():
-    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu
+    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu, mark_pad_edges
 
     tp = _tp_unequal().to('mps')
     K = FusedTP(tp)
@@ -476,11 +477,11 @@ def test_kernels_with_unequal_multiplicities_equal_e3nn():
     ):
         assert float((a - b).abs().max()) < 1e-4
     # pad edges at the end are skipped and get zero gradients
-    plan = EdgePlan()
     idx = idx.clone()
     idx[:, E - 5 :] = 0
-    plan.expect_padded = (E - 5, E)
-    plan.get(idx, N)
+    mark_pad_edges(idx, E - 5)
+    plan = EdgePlan().get(idx, N)
+    assert plan.num_real == E - 5
     w0 = w.detach().clone()
     w0[E - 5 :] = 0.0
     w0.requires_grad_(True)
@@ -613,12 +614,14 @@ def test_pad_edges_are_silent_in_fused_kernels(method, bucket):
     g0 = dl.unlabeled_atoms_to_graph(at, 4.0)
     ref = _run(model, AtomGraphData.from_numpy_dict(dict(g0)))
 
-    def padded(plan):
+    def padded(noted):
         g = AtomGraphData.from_numpy_dict(dict(g0)).to('mps')
-        assert pad(g, 4.0, bucket, plan) == g0['edge_index'].shape[1]
+        assert pad(g, 4.0, bucket) == g0['edge_index'].shape[1]
+        if not noted:  # a copy without the note on which edges are pads
+            g[KEY.EDGE_IDX] = g[KEY.EDGE_IDX].clone()
         return g
 
-    g = padded(model._mps_plan)  # the plan is told which edges are pads
+    g = padded(True)  # the edge tensor says which edges are pads
     out = model(g)
     out = {k: out[k].detach().cpu() for k in KEYS if k in out}
     for k in (KEY.PRED_TOTAL_ENERGY, KEY.PRED_FORCE, KEY.PRED_STRESS):
@@ -626,7 +629,7 @@ def test_pad_edges_are_silent_in_fused_kernels(method, bucket):
             float(ref[k].abs().max()), 1.0
         ), k
     # padded but treated as real edges: same result, and all derivatives finite
-    out = _run(model, padded(SimpleNamespace(expect_padded=None)))
+    out = _run(model, padded(False))
     for k, v in out.items():
         assert torch.isfinite(v).all(), k
     _close(ref, out)
@@ -653,7 +656,7 @@ def test_default_calculator_really_pads_on_the_gpu(method, cutoff):
     at.rattle(0.05, seed=3)
     at.calc = calc
     at.get_forces()
-    plan = calc.model._mps_plan
+    plan = calc.model._mps_plan.last
     n = dl.unlabeled_atoms_to_graph(at, cutoff)['edge_index'].shape[1]
     assert plan.num_edges % 256 == 0 and plan.num_real == n < plan.num_edges
 
@@ -699,7 +702,8 @@ def test_isolated_atoms_without_edges(bucket):
     at.calc = b
     eb, fb = at.get_potential_energy(), at.get_forces()
     assert abs(ea - eb) < 1e-4 and np.all(fa == 0.0) and np.all(fb == 0.0)
-    assert b.model._mps.n_real is None  # nothing to pad
+    last = b.model._mps_plan.last  # nothing to pad
+    assert last is None or last.num_real == last.num_edges
 
 
 @needs_mps
@@ -907,16 +911,17 @@ def test_batched_data_equals_single_graphs():
 
 @needs_mps
 def test_stale_padding_announcement_does_not_cut_edges():
-    from sevenn.mps.kernels import EdgePlan
+    from sevenn.mps.kernels import EdgePlan, mark_pad_edges, real_edges
 
     idx = torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]], device='mps')
-    p = EdgePlan()
-    p.expect_padded = (2, 4)  # same count, but the tail is not pad edges
-    p.get(idx, 3)
-    assert p.num_real == 4
-    p.expect_padded = (2, 9)  # other count
-    p.get(idx.clone(), 3)
-    assert p.num_real == 4 and p.expect_padded is None
+    mark_pad_edges(idx, 2)  # but the tail is not pad edges
+    assert EdgePlan().get(idx, 3).num_real == 4
+    assert real_edges(idx.clone()) is None  # the note is on that tensor only
+    pads = torch.tensor([[0, 1, 0, 0], [1, 0, 0, 0]], device='mps')
+    mark_pad_edges(pads, 2)
+    assert EdgePlan().get(pads, 3).num_real == 2
+    pads[0, 3] = 2  # an in-place change drops the note
+    assert real_edges(pads) is None and EdgePlan().get(pads, 3).num_real == 4
 
 
 @needs_mps
@@ -957,11 +962,10 @@ def test_enable_leaves_the_global_random_generator_alone():
 
 @needs_mps
 def test_too_large_graph_is_refused():
-    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu
+    from sevenn.mps.kernels import FusedTP, FusedUvu
 
     K = FusedTP(_tp().to('mps'))
-    plan = EdgePlan()
-    plan.num_edges, plan.num_nodes = 2**28, 10
+    plan = SimpleNamespace(num_edges=2**28, num_nodes=10)
     x = torch.zeros(1, K.nx, device='mps')
     with pytest.raises(RuntimeError, match='too large'):
         FusedUvu.apply(x, x, x, K, plan)
@@ -973,13 +977,133 @@ def test_edge_plan_notices_new_tensors_and_in_place_changes():
 
     idx = torch.tensor([[0, 1, 1], [1, 0, 2]], device='mps')
     p = EdgePlan()
-    p.get(idx, 3)
-    assert p.dst.cpu().tolist() == [0, 1, 1]
+    a = p.get(idx, 3)
+    assert a.dst.cpu().tolist() == [0, 1, 1] and p.get(idx, 3) is a  # cached
     idx[0, 0] = 2
-    p.get(idx, 3)
-    assert p.dst.cpu().tolist() == [2, 1, 1]
-    p.get(torch.tensor([[1, 1], [0, 2]], device='mps'), 3)
-    assert p.num_edges == 2
+    b = p.get(idx, 3)
+    assert b.dst.cpu().tolist() == [2, 1, 1]
+    assert p.get(torch.tensor([[1, 1], [0, 2]], device='mps'), 3).num_edges == 2
+    assert a.dst.cpu().tolist() == [0, 1, 1]  # a plan already given is kept
+
+
+@needs_mps
+def test_edge_plan_snapshot_is_not_changed_by_a_later_graph():
+    """A plan returned to a forward describes its graph for good: a later graph of
+    the same size (atoms and edges) gets its own plan, and a plan cannot be
+    edited."""
+    import copy
+
+    from sevenn.mps.kernels import EdgePlan
+
+    a_idx = torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]], device='mps')
+    b_idx = torch.tensor([[2, 2, 0, 1], [0, 1, 2, 2]], device='mps')
+    p = EdgePlan()
+    a = p.get(a_idx, 3)
+    b = p.get(b_idx, 3)
+    assert a is not b
+    assert a.dst.cpu().tolist() == [0, 1, 1, 2]
+    assert a.src.cpu().tolist() == [1, 0, 2, 1]
+    assert b.dst.cpu().tolist() == [2, 2, 0, 1]
+    with pytest.raises(AttributeError, match='read-only'):
+        a.num_real = 2
+    twin = copy.deepcopy(p)  # the lock is not copied, a new one is made
+    assert twin.get(b_idx, 3).dst.cpu().tolist() == [2, 2, 0, 1]
+
+
+@needs_mps
+def test_edge_plan_keeps_its_own_copy_of_an_int32_edge_list():
+    from sevenn.mps.kernels import EdgePlan
+
+    idx = torch.tensor([[0, 1, 0], [1, 0, 2]], dtype=torch.int32, device='mps')
+    a = EdgePlan().get(idx, 3)
+    idx[0, 0] = 1  # edited in place after the plan was given out
+    assert a.dst.cpu().tolist() == [0, 1, 0] and a.src.cpu().tolist() == [1, 0, 2]
+
+
+def test_edge_plan_pickles_empty_and_loads_older_state():
+    """A copied or pickled plan starts empty (the knot coordinates hold a weak
+    reference); a plan pickled by 0.3.5 (other attributes) loads as an empty one."""
+    import pickle
+    import weakref
+
+    from sevenn.mps.kernels import EdgePlan
+
+    idx = torch.tensor([[0, 1, 1], [1, 0, 2]])
+    p = EdgePlan()
+    r = torch.zeros(3)
+    p.get(idx, 3).cache['table_coords'] = (weakref.ref(r),)
+    q = pickle.loads(pickle.dumps(p))
+    assert q.last is None and q.get(idx, 3).dst.tolist() == [0, 1, 1]
+    old = EdgePlan.__new__(EdgePlan)
+    old.__setstate__(
+        {'edge_idx': None, 'version': -1, 'num_nodes': -1, 'expect_padded': None}
+    )
+    old.drop_caches()
+    assert old.last is None and old.get(idx, 3).num_edges == 3
+
+
+def test_edge_plan_drops_only_the_cache_of_the_given_graph():
+    from sevenn.mps.kernels import EdgePlan
+
+    a_idx = torch.tensor([[0, 1], [1, 0]])
+    b_idx = torch.tensor([[0, 2], [2, 0]])
+    p = EdgePlan()
+    a, b = p.get(a_idx, 3), p.get(b_idx, 3)
+    a.cache['x'], b.cache['x'] = 1, 2
+    p.drop_caches(a_idx)  # a call on A ends while B is the last graph
+    assert b.cache == {'x': 2}
+    p.drop_caches(b_idx)
+    assert b.cache == {}
+    p.get(a_idx, 3).cache['x'] = 3
+    p.drop_caches()  # no graph given: the last one
+    assert p.last.cache == {}
+
+
+def _two_graphs_of_one_size():
+    """Two graphs with the same atoms and, once padded to 256, the same edges, but
+    different connectivity."""
+    a, b = _graph(seed=1), _graph(seed=5, sheared=True)
+    na, nb = a[KEY.EDGE_IDX].shape[1], b[KEY.EDGE_IDX].shape[1]
+    assert a[KEY.NUM_ATOMS] == b[KEY.NUM_ATOMS] and na != nb
+    assert -(-na // 256) == -(-nb // 256)
+    return a, b
+
+
+@needs_mps
+def test_a_call_made_inside_another_keeps_each_graph():
+    """Two calls on one prepared model, the second made while the first is between
+    its edge plan and its convolution kernel (a hook on the radial network): each
+    call keeps its own graph and padding. This is the interleaving two threads
+    sharing a model would give (PyTorch 2.14 on the Apple GPU itself crashes with two
+    threads, so they are not tested). Same atom and padded edge counts, so a swapped
+    graph would pass every shape check."""
+    from sevenn.mps.modules import FusedConvolution
+
+    model = _model()
+    mps.prepare(model)
+    assert model._mps.bucket == 256
+    ga, gb = _two_graphs_of_one_size()
+    ref_a, ref_b = _run(model, ga), _run(model, gb)
+    conv = next(m for m in model.modules() if isinstance(m, FusedConvolution))
+    inner = {}
+
+    def nested(module, args, out):
+        if not inner:
+            inner['b'] = None
+            inner['b'] = _run(model, gb)
+        return out
+
+    handle = conv.weight_nn.register_forward_hook(nested)
+    try:
+        g = ga.clone().to('mps')
+        out = model(g)
+        out_a = {k: out[k].detach().cpu() for k in KEYS if k in out}
+    finally:
+        handle.remove()
+    _close(ref_b, inner['b'])
+    _close(ref_a, out_a)
+    # and the outer call was unpadded with its own count of real edges
+    assert out[KEY.EDGE_IDX].shape[1] == ga[KEY.EDGE_IDX].shape[1]
 
 
 def _calc(model, off=False, **kw):
@@ -1107,13 +1231,15 @@ def test_failed_call_leaves_no_padding_note_for_the_next_graph():
     with pytest.raises(RuntimeError, match='boom'):
         a.get_potential_energy()
     plan = calc.model._mps_plan
-    assert plan.expect_padded is not None  # the hook ran, the call failed
+    # the pre-hook padded the graph, the call failed, and the forward hook (run
+    # after a failure too) emptied the caches; the pad note stays on the graph
+    assert plan.last is None or not plan.last.cache
     calc.model.forward = good
     b = a.copy()
     b.calc = ref
     assert abs(a.get_potential_energy() - b.get_potential_energy()) < 1e-3
     assert np.abs(a.get_forces() - b.get_forces()).max() < 1e-4
-    assert plan.expect_padded is None
+    assert not plan.last.cache
 
 
 @needs_mps
@@ -1589,7 +1715,7 @@ def test_padded_batch_gives_the_same_training_step(method):
     ref, gref, _ = _step(model, batch)
     mps.prepare(model, bucket=64)
     got, ggot, n_out = _step(model, batch)
-    plan = model._mps_plan
+    plan = model._mps_plan.last
     assert plan.num_edges % 64 == 0 and plan.num_edges > n_real
     assert plan.num_real == n_real  # the kernels saw only the real edges
     assert n_out == n_real  # and the output has them only
@@ -1644,7 +1770,7 @@ def test_output_and_input_keep_the_real_edges_only():
     n_atoms = int(batch[KEY.POS].shape[0])
     idx = batch[KEY.EDGE_IDX].clone()
     out = model(batch)
-    assert model._mps_plan.num_edges % 64 == 0  # it was padded inside
+    assert model._mps_plan.last.num_edges % 64 == 0  # it was padded inside
     assert out[KEY.EDGE_IDX].shape[1] == n_real
     assert out[KEY.EDGE_VEC].shape[0] == n_real
     assert out[KEY.POS].shape[0] == n_atoms
@@ -1881,11 +2007,12 @@ def test_the_same_graph_after_a_failed_call_is_not_padded_twice():
     model.forward = boom
     with pytest.raises(RuntimeError, match='boom'):
         model(graph)
-    assert int(graph[KEY.EDGE_IDX].shape[1]) > n  # left padded by the failure
+    # the forward hook (run after a failure too) unpadded the caller's graph
+    assert int(graph[KEY.EDGE_IDX].shape[1]) == n
     model.forward = good
     out = model(graph)
     assert int(out[KEY.EDGE_IDX].shape[1]) == n
-    assert model._mps_plan.num_real == n
+    assert model._mps_plan.last.num_real == n
     _close(want, {k: out[k].detach().cpu() for k in KEYS if k in out})
 
 
@@ -1898,7 +2025,7 @@ def test_fused_second_order_equals_e3nn(tp_fn, grouped, x_grad, pad, monkeypatch
     """Second order without create_graph, as in force training: the backward of the
     first backward runs the fused kernels and equals e3nn."""
     from sevenn.mps import kernels as mps_fused
-    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu
+    from sevenn.mps.kernels import EdgePlan, FusedTP, FusedUvu, mark_pad_edges
 
     calls = []
     second = mps_fused._uvu_second
@@ -1931,10 +2058,9 @@ def test_fused_second_order_equals_e3nn(tp_fn, grouped, x_grad, pad, monkeypatch
     K = FusedTP(tp, grouped=grouped)
 
     def fused(x, y, w):
-        plan = EdgePlan()
         if pad:
-            plan.expect_padded = (E - pad, E)
-        return FusedUvu.apply(x, y, w, K, plan.get(idx, N))
+            mark_pad_edges(idx, E - pad)
+        return FusedUvu.apply(x, y, w, K, EdgePlan().get(idx, N))
 
     got = {}
     for name, f in (('ref', ref), ('fused', fused)):
@@ -2184,7 +2310,7 @@ def test_train_mode_polar_losses_equal_e3nn():
 def test_edge_plan_built_on_the_gpu_equals_the_numpy_orders(
     num_nodes, num_edges, pad, ordered
 ):
-    from sevenn.mps.kernels import EdgePlan
+    from sevenn.mps.kernels import EdgePlan, mark_pad_edges
 
     rng = np.random.default_rng(num_edges)
     idx = rng.integers(0, num_nodes, (2, num_edges))
@@ -2192,13 +2318,12 @@ def test_edge_plan_built_on_the_gpu_equals_the_numpy_orders(
         idx = idx[:, np.argsort(idx[0], kind='stable')]
     if pad:
         idx[:, num_edges - pad :] = 0
-    p = EdgePlan()
+    t = torch.from_numpy(idx).to('mps')
     if pad:
-        p.expect_padded = (num_edges - pad, num_edges)
-    p.get(torch.from_numpy(idx).to('mps'), num_nodes)
+        mark_pad_edges(t, num_edges - pad)
+    p = EdgePlan().get(t, num_nodes)
     num_real = num_edges - pad
     assert (p.num_edges, p.num_real, p.num_nodes) == (num_edges, num_real, num_nodes)
-    assert p.expect_padded is None
     want = _numpy_plan(idx, num_nodes, num_real)
     for name, ref in want.items():
         got = getattr(p, name)

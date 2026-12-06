@@ -32,6 +32,7 @@
 #include <torch/script.h>
 #include <torch/torch.h>
 
+#include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 
 #include <mpi.h>
@@ -68,22 +69,22 @@ DeviceBuffManager &DeviceBuffManager::getInstance() {
   return instance;
 }
 
-void DeviceBuffManager::get_buffer(int send_size, int recv_size,
-                                   float *&buf_send_ptr, float *&buf_recv_ptr) {
-  if (send_size > send_buf_size) {
+bool DeviceBuffManager::get_buffer(size_t n, float *&buf_send_ptr,
+                                   float *&buf_recv_ptr) {
+  if (n > buf_size) {
+    const size_t size = n + n / 2; // room to grow, as LAMMPS' BUFFACTOR 1.5
     cudaFree(buf_send_device);
-    cudaError_t cuda_err =
-        cudaMalloc(&buf_send_device, send_size * sizeof(float));
-    send_buf_size = send_size;
-  }
-  if (recv_size > recv_buf_size) {
     cudaFree(buf_recv_device);
-    cudaError_t cuda_err =
-        cudaMalloc(&buf_recv_device, recv_size * sizeof(float));
-    recv_buf_size = recv_size;
+    buf_send_device = buf_recv_device = nullptr;
+    buf_size = 0;
+    if (cudaMalloc(&buf_send_device, size * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&buf_recv_device, size * sizeof(float)) != cudaSuccess)
+      return false;
+    buf_size = size;
   }
   buf_send_ptr = buf_send_device;
   buf_recv_ptr = buf_recv_device;
+  return true;
 }
 
 DeviceBuffManager::~DeviceBuffManager() {
@@ -945,15 +946,24 @@ void PairE3GNNParallel::unpack_forward_init(int n, int first, int comm_phase) {
   }
 }
 
+// CUDA-aware MPI path: rows idx of x_comm into the device MPI buffer. MPI reads
+// the buffer as soon as this returns and knows nothing of torch's CUDA stream,
+// so the gather must have finished: without the wait, a send could carry stale
+// rows (seen as run-to-run force differences when ghosts are relayed, i.e.
+// more than one swap per direction).
+void PairE3GNNParallel::gather_to_mpi_buffer(float *buf, int n,
+                                             const torch::Tensor &idx) {
+  auto buf_tensor = torch::from_blob(buf, {n, x_dim}, FLOAT_TYPE.device(device));
+  torch::index_select_out(buf_tensor, x_comm, 0, idx);
+  c10::cuda::getCurrentCUDAStream().synchronize();
+}
+
 int PairE3GNNParallel::pack_forward_comm_gnn(float *buf, int comm_phase) {
   std::vector<long> &idx_map = comm_index_pack_forward[comm_phase];
   const int n = static_cast<int>(idx_map.size());
   if (use_cuda_mpi && n != 0) {
     torch::Tensor &idx_map_tensor = comm_index_pack_forward_tensor[comm_phase];
-    auto selected = x_comm.index_select(0, idx_map_tensor); // its size is x_dim * n
-    cudaError_t cuda_err =
-        cudaMemcpy(buf, selected.data_ptr<float>(), (x_dim * n) * sizeof(float),
-                   cudaMemcpyDeviceToDevice);
+    gather_to_mpi_buffer(buf, n, idx_map_tensor);
   } else {
     int i, j, m;
     m = 0;
@@ -978,6 +988,8 @@ void PairE3GNNParallel::unpack_forward_comm_gnn(float *buf, int comm_phase) {
         torch::from_blob(buf, {n, x_dim}, FLOAT_TYPE.device(device));
     x_comm.scatter_(0, idx_map_tensor.repeat_interleave(x_dim).view({n, x_dim}),
                     buf_tensor);
+    // the scatter reads buf, which the next swap's MPI_Irecv overwrites
+    c10::cuda::getCurrentCUDAStream().synchronize();
   } else {
     int i, j, m;
     m = 0;
@@ -997,8 +1009,7 @@ int PairE3GNNParallel::pack_reverse_comm_gnn(float *buf, int comm_phase) {
 
   if (use_cuda_mpi && n != 0) {
     torch::Tensor &idx_map_tensor = comm_index_unpack_forward_tensor[comm_phase];
-    auto selected = x_comm.index_select(0, idx_map_tensor);
-    cudaError_t cuda_err = cudaMemcpy(buf, selected.data_ptr<float>(), (x_dim * n) * sizeof(float), cudaMemcpyDeviceToDevice);
+    gather_to_mpi_buffer(buf, n, idx_map_tensor);
   } else {
     int i, j, m;
     m = 0;
@@ -1023,6 +1034,8 @@ void PairE3GNNParallel::unpack_reverse_comm_gnn(float *buf, int comm_phase) {
         torch::from_blob(buf, {n, x_dim}, FLOAT_TYPE.device(device));
     x_comm.scatter_(0, idx_map_tensor.repeat_interleave(x_dim).view({n, x_dim}),
                     buf_tensor, "add");
+    // the scatter reads buf, which the next swap's MPI_Irecv overwrites
+    c10::cuda::getCurrentCUDAStream().synchronize();
   } else {
     int i, j, m;
     m = 0;

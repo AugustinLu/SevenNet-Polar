@@ -30,7 +30,7 @@ lists; moving it away (`model.to('cpu')`) undoes it. The model object is changed
 The 0.3 options (`mps_opt`, `mps_edge_bucket`, `SEVENNET_MPS_OPT`, `--enable_mps`) are gone in 0.3.3.
 
 A model built with cuEquivariance, FlashTP or OpenEquivariance cannot move to the Apple GPU (error). The fused
-kernels need `torch.mps.compile_shader`, public from PyTorch 2.7; 0.3.5 is tested on PyTorch 2.14 and 2.15 (SevenNet-Polar
+kernels need `torch.mps.compile_shader`, public from PyTorch 2.7; 0.3.6 is tested on PyTorch 2.14 and 2.15 (SevenNet-Polar
 0.3 on 2.10 to 2.15; on 2.7 to 2.9 it ran checkpoints, but a model on the GPU could not be deep-copied). PyTorch 2.6, or
 weights other than float32, run the reference code on the GPU with a warning. Before PyTorch 2.6 the GPU cannot run SevenNet at all (no `scatter_reduce` on MPS), so the move stops with an
 error. A module the kernels do not cover (a uvu path whose input and output multiplicities differ, a gate activation
@@ -48,6 +48,12 @@ inputs since 0.3.3; the linear and gate kernels have first derivatives only, so 
 raises an error from those layers. The kernels index with 32-bit integers: a convolution needs edges × weights per
 edge below 2^31 (SevenNet-PM-M: about 493,000 edges, some 6,000 atoms of ZrO2), whatever the memory; larger graphs
 stop with an error that names `SEVENN_DISABLE_MPS=1`.
+
+These are properties of a model with its radial networks. A calculator built from a checkpoint on the Apple GPU, as
+above, replaces them by radial tables by default (`docs/source/user_guide/mps.md`, Radial tables): the tables are
+buffers fitted once, so `calc.model` has no radial-network parameters to differentiate, train or save, and its table
+kernels raise an error under `create_graph=True` in eval mode. For parameter gradients, Hessians, training from the
+calculator's model or saving it, build the calculator with `radial_table=False`.
 
 Training: in `model.train()` the convolutions keep running the fused kernels. The product is linear in each of its inputs, so
 each derivative of the backward pass is one of the same three kernels with an input swapped; written as autograd functions that

@@ -39,7 +39,9 @@ weight array only while a table is a few MB. In float32 the forces, stress and B
 charges of this grid are as close to the float64 radial network as those of
 upstream's grid and of the float32 network itself (M5 Pro, five models). The finer
 grid matters for autograd second derivatives (Hessians), whose table error falls
-only as the square of the step. An explicit radial_knots is used as given.
+only as the square of the step. A custom checkpoint whose r_on is off this grid keeps
+the exact networks under the implicit default (warned); radial_table=True tabulates
+it with a warning. An explicit radial_knots is used as given.
 
 Scope: eval mode, first derivatives (energy, forces, stress, the Polar heads).
 Train mode and the reference e3nn code run the table's own PyTorch code
@@ -59,6 +61,7 @@ from sevenn.nn.radial_table import RadialTable  # noqa: F401
 from sevenn.nn.radial_table_d2 import (  # noqa: F401
     RadialTableD2,
     second_order_tables,
+    tabulate_radial_atomic,
 )
 
 ENV = 'SEVENN_MPS_RADIAL_TABLE'
@@ -88,24 +91,37 @@ def table_from_env() -> Tuple[Optional[bool], Optional[int]]:
     return True, n
 
 
-def step_knots(model, r_min: float, step: float = DEFAULT_MPS_STEP) -> int:
-    """Knots of the uniform grid on [r_min, cutoff] with spacing step: a whole
-    number of steps, one interval more (spacing a little below step) when the
-    cutoff is not a multiple of step past r_min. Warns when the cutoff function's
-    r_on (XPLOR) is not on a knot."""
+def off_grid_r_on(model, r_min: float, knots: int) -> Optional[float]:
+    """r_on of the cutoff function (XPLOR) when it lies inside (r_min, cutoff) but
+    not on a knot of the uniform knots-knot grid on [r_min, cutoff]; else None.
+    The second derivative of the weights jumps at r_on, so a cubic interval
+    across it fits worse there (7net-0, 512 knots: forces off by 2-8e-5 eV/A)."""
     cutoff = float(model.cutoff)
-    knots = max(1, ceil(round((cutoff - r_min) / step, 9))) + 1
     cut = getattr(model._modules.get('edge_embedding'), 'cutoff_function', None)
     r_on = getattr(cut, 'r_on', None)
-    if r_on is not None and r_min < float(r_on) < cutoff:
-        n = (float(r_on) - r_min) * (knots - 1) / (cutoff - r_min)
-        if abs(n - round(n)) > 1e-6:
-            warnings.warn(
-                f'radial table: r_on = {float(r_on)} of the cutoff function is not '
-                f'on a knot of the {knots}-knot grid on [{r_min}, {cutoff}]; forces '
-                'may be off there (7net-0, 512 knots: 2-8e-5 eV/A), pass '
-                'radial_knots or radial_r_min to put it on one'
-            )
+    if r_on is None or not r_min < float(r_on) < cutoff:
+        return None
+    n = (float(r_on) - r_min) * (knots - 1) / (cutoff - r_min)
+    return None if abs(n - round(n)) <= 1e-6 else float(r_on)
+
+
+def step_knots(
+    model, r_min: float, step: float = DEFAULT_MPS_STEP, warn: bool = True
+) -> int:
+    """Knots of the uniform grid on [r_min, cutoff] with spacing step: a whole
+    number of steps, one interval more (spacing a little below step) when the
+    cutoff is not a multiple of step past r_min. Warns (warn=True) when the cutoff
+    function's r_on (XPLOR) is not on a knot."""
+    cutoff = float(model.cutoff)
+    knots = max(1, ceil(round((cutoff - r_min) / step, 9))) + 1
+    r_on = off_grid_r_on(model, r_min, knots)
+    if warn and r_on is not None:
+        warnings.warn(
+            f'radial table: r_on = {r_on} of the cutoff function is not '
+            f'on a knot of the {knots}-knot grid on [{r_min}, {cutoff}]; forces '
+            'may be off there (7net-0, 512 knots: 2-8e-5 eV/A), pass '
+            'radial_knots or radial_r_min to put it on one'
+        )
     return knots
 
 
@@ -155,17 +171,16 @@ def fused_convolution_names(model):
 def tabulate(model, knots: Optional[int], r_min: float, every: bool = False) -> int:
     """Radial tables for a model prepared on the Apple GPU (model.to('mps') done):
     for the convolutions that run the fused kernels (every=True: for all of them
-    except those whose table kernels do not compile).
+    except those whose table kernels do not compile). every=False is the
+    calculator's implicit default: with knots None, an XPLOR r_on off the default
+    grid keeps the exact networks (warned); every=True tabulates and warns.
+    All or nothing: a fit that fails leaves the radial networks as they were.
     The tables are fitted in float64 on the CPU, as upstream does (MPS has no
     float64): the model leaves the Apple GPU, which undoes the switch, and comes
     back, which switches it again with the tables. Returns the knots, or 0 when
     nothing was tabulated (the reference code, no fused convolution, a convolution
     whose table kernels do not compile keeps its exact network)."""
-    from sevenn.nn.radial_table import (
-        _convolutions,
-        supports_radial_table,
-        tabulate_radial,
-    )
+    from sevenn.nn.radial_table import _convolutions, supports_radial_table
 
     from .kernels import _lib
 
@@ -192,7 +207,18 @@ def tabulate(model, knots: Optional[int], r_min: float, every: bool = False) -> 
     if not fused and not every:
         return 0
     if knots is None:
-        knots = default_knots(model, 'mps', r_min)
+        knots = step_knots(model, r_min, warn=every)
+        r_on = off_grid_r_on(model, r_min, knots)
+        if r_on is not None and not every:
+            # the implicit default does not fit a cubic across r_on (where d2w/dr2
+            # jumps): a custom cutoff whose r_on is off the grid stays exact
+            warnings.warn(
+                f'radial table: r_on = {r_on} of the cutoff function is not on a '
+                f'knot of the default {knots}-knot grid on [{r_min}, {cutoff}], so '
+                'the radial networks stay exact; to tabulate, pass radial_knots '
+                '(and radial_r_min) that put r_on on a knot'
+            )
+            return 0
     # every=True: the reference-code convolutions too, but never one whose table
     # kernels failed (its eval forward would call them)
     others = sorted(failed) if every else [n for n in convs if n not in fused]
@@ -203,7 +229,7 @@ def tabulate(model, knots: Optional[int], r_min: float, every: bool = False) -> 
         model.to(
             'cpu'
         )  # leaving the Apple GPU undoes the switch (sevenn/mps/runtime.py)
-        tabulate_radial(model, knots, r_min, exclude=others)
+        tabulate_radial_atomic(model, knots, r_min, exclude=others)
         second_order_tables(model)
     finally:  # on an error too: back on the device, mode kept, switched again
         model.to(device)

@@ -43,9 +43,10 @@ convolution then runs the usual path when its radial tensors fit in the whole ke
 budget.
 The budget is a heuristic for the radial tensors, not a bound on peak memory: node
 features, spherical harmonics, backward work space, other models and other processes
-are not counted. It is a process-wide counter, reset by the first chunked convolution
-of each model call, and assumes one call at a time (no threads, and each call's
-backward pass done before the next call, as in the calculators, MD and optimizers).
+are not counted. It is kept on the call's edge_index tensor, reset by the first
+chunked convolution of each model call, and counts the radial tensors of that call
+only: a backward pass still pending from an earlier call is not counted (the
+calculators, MD and optimizers finish each call's backward before the next call).
 Since chunked convolutions give first derivatives only, with 'auto' create_graph
 raises only for graphs large enough to be chunked.
 Scope: eval mode, first derivatives (energy, forces, stress, and the Polar heads).
@@ -55,14 +56,14 @@ e3nn's FullyConnectedNet when the radial kernels are off.
 
 import os
 import warnings
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 from e3nn.nn import FullyConnectedNet
 
 from sevenn.nn.radial_table import RadialTable
 
-from .kernels import EdgePlan, _uvu_adj_x, _uvu_adj_yw, _uvu_fwd
+from .kernels import EdgeCsr, _uvu_adj_x, _uvu_adj_yw, _uvu_fwd
 from .modules import FusedConvolution
 from .radial import (
     FusedRadial,
@@ -320,22 +321,16 @@ class _ChunkedUvuNet(torch.autograd.Function):
         return (xbar, ybar, bbar, None, None, None, None, *Wbar)
 
 
-# chunk plans of the last graph per chunk size, shared by the convolutions of one
-# call
-_plans: Dict[object, object] = {}
-_budget: Dict[str, int] = {
-    'total': 0,
-    'left': 0,
-    'chunk': 0,
-}  # 'auto' mode, reset by the first convolution of a call
+# 'auto' mode: the budget of a call, on its edge_index tensor (reset by the first
+# chunked convolution of each call)
+_BUDGET_ATTR = '_mps_chunk_budget'
 
 
-def _chunk_plans(edge_idx, num_nodes: int, num_real: int, chunk: int, K) -> List:
-    graph = (edge_idx._version, num_nodes, num_real)
-    old: Optional[tuple] = _plans.get('graph')  # type: ignore[assignment]
-    if old is None or old[0] is not edge_idx or old[1:] != graph:
-        _plans.clear()
-        _plans['graph'] = (edge_idx,) + graph
+def _chunk_plans(
+    edge_idx, csr: EdgeCsr, num_nodes: int, num_real: int, chunk: int, K
+) -> List:
+    """The EdgeCsr of each chunk of the real edges, kept in the cache of csr (the
+    graph's EdgeCsr): shared by the convolutions of a call, and by nothing else."""
     # checked for every convolution (its K), also when the plans of this chunk size
     # are cached
     if num_nodes * max(K.nx, K.nout) >= 2**31:
@@ -348,18 +343,21 @@ def _chunk_plans(edge_idx, num_nodes: int, num_real: int, chunk: int, K) -> List
             'graph too large for the fused kernels (32-bit indices), use a smaller '
             'chunk'
         )
-    if chunk not in _plans:
-        _plans[chunk] = [
+    key = ('chunks', chunk, num_real)
+    plans = csr.cache.get(key)
+    if plans is None:
+        plans = [
             (
                 a,
                 min(num_real, a + chunk),
-                EdgePlan()
-                .get(edge_idx[:, a : min(num_real, a + chunk)], num_nodes)
-                .__dict__.copy(),
+                EdgeCsr(
+                    edge_idx[:, a : min(num_real, a + chunk)], num_nodes
+                ).kernel_args(),
             )
             for a in range(0, num_real, chunk)
         ]
-    return _plans[chunk]  # type: ignore[return-value]
+        csr.cache[key] = plans
+    return plans
 
 
 def _bytes_per_edge(net) -> int:
@@ -397,10 +395,13 @@ class ChunkedConvolution(FusedConvolution):
         plan = self._plan.get(edge_idx, x.shape[0])
         chunk = self.radial_chunk
         if self.auto:
-            # before any early return, so that every call starts with a full budget
-            if self.first:
-                _budget['left'] = _budget['total'] = keep_budget()
-                _budget['chunk'] = chunk_budget()
+            # before any early return, so that every call starts with a full budget;
+            # kept on the call's edge tensor, which no other call uses or replaces
+            budget = getattr(edge_idx, _BUDGET_ATTR, None)
+            if self.first or budget is None:
+                budget = {'total': keep_budget(), 'chunk': chunk_budget()}
+                budget['left'] = budget['total']
+                setattr(edge_idx, _BUDGET_ATTR, budget)
             if plan.num_real == 0:
                 return FusedConvolution.forward(self, data)
             K = self._kernels
@@ -412,18 +413,18 @@ class ChunkedConvolution(FusedConvolution):
             if (
                 not torch.is_grad_enabled()
             ):  # nothing is kept: only the transient radial tensors count
-                if fits and kept <= _budget['total']:
+                if fits and kept <= budget['total']:
                     return FusedConvolution.forward(self, data)
-            elif fits and kept <= _budget['left']:
-                _budget['left'] -= kept
+            elif fits and kept <= budget['left']:
+                budget['left'] -= kept
                 return FusedConvolution.forward(self, data)
             chunk = min(
-                DEFAULT_CHUNK, max(MIN_AUTO_CHUNK, _budget['chunk'] // per_edge)
+                DEFAULT_CHUNK, max(MIN_AUTO_CHUNK, budget['chunk'] // per_edge)
             )
         elif plan.num_real <= chunk:
             return FusedConvolution.forward(self, data)
         plans = _chunk_plans(
-            edge_idx, x.shape[0], int(plan.num_real), chunk, self._kernels
+            edge_idx, plan, x.shape[0], int(plan.num_real), chunk, self._kernels
         )
         spec = radial_layers(self.weight_nn) if self.whole_network else None
         if (

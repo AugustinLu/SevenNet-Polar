@@ -27,6 +27,7 @@ from sevenn.nn.convolution import (
 )
 
 from . import _policy
+from .kernels import real_edges
 from .modules import check_torch, disable, enable
 from .padding import pad, padding_is_safe, unpad
 
@@ -43,8 +44,8 @@ class MpsState:
         self.plan = plan  # edge plan shared by the fused convolutions, or None
         self.bucket = bucket  # 0: no padding
         self.cutoff = cutoff
-        self.n_real: Optional[int] = None  # edges of the call in progress
-        self.padded_idx = None  # its padded edge_index, to undo after a failed call
+        # nothing per call: a padded graph carries its own count of real edges
+        # (kernels.real_edges), so calls on one model (threads) do not mix
 
 
 def _device_type_after(model, fn) -> Optional[str]:
@@ -173,8 +174,9 @@ def _prepare(model, bucket: int) -> Dict[str, int]:
     model.__dict__['_mps'] = MpsState(report, plan, padded, cutoff)
     if padded:
         model.register_forward_pre_hook(_pad_hook)
-    # always: it also drops the knot coordinates of the call (8 bytes per edge)
-    model.register_forward_hook(_unpad_hook)
+    # always, and after a forward that raised too (always_call): it also drops
+    # the knot coordinates of the call (8 bytes per edge)
+    model.register_forward_hook(_unpad_hook, always_call=True)
     return report
 
 
@@ -190,6 +192,7 @@ def restore(model) -> None:
     ):
         for k in [k for k, h in hooks.items() if h is fn]:
             del hooks[k]
+            model._forward_hooks_always_called.pop(k, None)
     model.__dict__.pop('_mps', None)
 
 
@@ -201,28 +204,33 @@ def report(model) -> Dict[str, int]:
 
 def _pad_hook(model, args):
     st = model.__dict__['_mps']
-    st.plan.expect_padded = None
     data = args[0]
-    if (
-        st.n_real is not None
-        and st.padded_idx is not None
-        and data[KEY.EDGE_IDX] is st.padded_idx
-    ):
-        unpad(data, st.n_real)  # the same graph again after a failed call
-    st.n_real, st.padded_idx = None, None
+    n_real = real_edges(data[KEY.EDGE_IDX])
+    if n_real is not None:
+        unpad(data, n_real)  # a graph still padded by an earlier call
     # under autocast the convolutions fall back to e3nn, which would visit pad edges
     if not torch.is_autocast_enabled('mps'):
-        st.n_real = pad(data, st.cutoff, st.bucket, st.plan)
-        if st.n_real is not None:
-            st.padded_idx = data[KEY.EDGE_IDX]
+        pad(data, st.cutoff, st.bucket)
     return None
+
+
+def _edges_of(data) -> Optional[torch.Tensor]:
+    try:
+        return data[KEY.EDGE_IDX]
+    except (KeyError, AttributeError, TypeError, IndexError):
+        return None
 
 
 def _unpad_hook(model, args, out):
     st = model.__dict__['_mps']
-    st.plan.expect_padded = None
-    st.plan.__dict__.pop('_table_coords', None)  # the knot coordinates of this call
-    n_real, st.n_real, st.padded_idx = st.n_real, None, None
+    # out is None when the forward raised: the caller's graph (padded in place) is
+    # unpadded as well
+    data = out if out is not None else (args[0] if args else None)
+    edge_idx = _edges_of(data)
+    if st.plan is not None:
+        # the caches of this call's graph (knot coordinates: 8 bytes per edge)
+        st.plan.drop_caches(edge_idx)
+    n_real = None if edge_idx is None else real_edges(edge_idx)
     if n_real is not None:
-        unpad(out, n_real)
+        unpad(data, n_real)
     return None

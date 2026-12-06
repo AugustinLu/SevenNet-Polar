@@ -1054,6 +1054,36 @@ void CommBrick::reverse_comm(Pair *pair)
   }
 }
 
+/* ----------------------------------------------------------------------
+   buffers for the GNN messages of PairE3GNNParallel: x_dim floats per atom.
+   buf_send/buf_recv are sized by LAMMPS for its own messages, and the device
+   buffers used to be allocated with those sizes counted as floats, so neither
+   was checked against the GNN messages. Sized here for the largest swap, in
+   either direction (forward sends sendnum and receives recvnum atoms per swap,
+   reverse the other way round).
+------------------------------------------------------------------------- */
+
+void CommBrick::gnn_buffers(PairE3GNNParallel *pair, float *&buf_send_, float *&buf_recv_)
+{
+  int maxcount = 0;
+  for (int iswap = 0; iswap < nswap; iswap++)
+    maxcount = MAX(maxcount, MAX(sendnum[iswap], recvnum[iswap]));
+  const bigint need = (bigint) pair->get_x_dim() * maxcount;  // floats
+
+  if (pair->use_cuda_mpi_()) {
+    if (!DeviceBuffManager::getInstance().get_buffer((size_t) need, buf_send_, buf_recv_))
+      error->one(FLERR, "PairE3GNNParallel: cannot allocate {} floats for the device comm buffers", need);
+  } else {
+    const bigint need_d = (need + 1) / 2;  // the host buffers hold doubles
+    if (need_d > MAXSMALLINT)
+      error->one(FLERR, "PairE3GNNParallel: comm buffer of {} floats is too large", need);
+    if (need_d > maxsend) grow_send((int) need_d, 0);
+    if (need_d > maxrecv) grow_recv((int) need_d);
+    buf_send_ = reinterpret_cast<float*>(buf_send);
+    buf_recv_ = reinterpret_cast<float*>(buf_recv);
+  }
+}
+
 void CommBrick::forward_comm(PairE3GNNParallel *pair)
 {
   int iswap,n;
@@ -1061,13 +1091,8 @@ void CommBrick::forward_comm(PairE3GNNParallel *pair)
 
   const bool comm_preprocess_done = pair->is_comm_preprocess_done();
   const int nsize = pair->get_x_dim();
-  float *buf_send_, *buf_recv_;
-  if(pair->use_cuda_mpi_()) {
-    DeviceBuffManager::getInstance().get_buffer(maxsend+bufextra, maxrecv,buf_send_, buf_recv_);
-  } else {
-    buf_send_ = reinterpret_cast<float*>(buf_send);
-    buf_recv_ = reinterpret_cast<float*>(buf_recv);
-  }
+  float *buf_send_ = nullptr, *buf_recv_ = nullptr;
+  if (comm_preprocess_done) gnn_buffers(pair, buf_send_, buf_recv_);
   if(!comm_preprocess_done) {
     pair->notify_proc_ids(sendproc, recvproc);
   }
@@ -1101,12 +1126,7 @@ void CommBrick::reverse_comm(PairE3GNNParallel *pair)
   const bool comm_preprocess_done = pair->is_comm_preprocess_done();
   int nsize = pair->get_x_dim();
   float *buf_send_, *buf_recv_;
-  if(pair->use_cuda_mpi_()) {
-    DeviceBuffManager::getInstance().get_buffer(maxsend+bufextra, maxrecv,buf_send_, buf_recv_);
-  } else {
-    buf_send_ = reinterpret_cast<float*>(buf_send);
-    buf_recv_ = reinterpret_cast<float*>(buf_recv);
-  }
+  gnn_buffers(pair, buf_send_, buf_recv_);
 
   for (iswap = nswap-1; iswap >= 0; iswap--) {
     if(sendproc[iswap] == me) continue;
