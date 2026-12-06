@@ -207,20 +207,30 @@ def _pad_hook(model, args):
     data = args[0]
     n_real = real_edges(data[KEY.EDGE_IDX])
     if n_real is not None:
-        unpad(data, n_real)  # the same graph again after a failed call
+        unpad(data, n_real)  # a graph still padded by an earlier call
     # under autocast the convolutions fall back to e3nn, which would visit pad edges
     if not torch.is_autocast_enabled('mps'):
         pad(data, st.cutoff, st.bucket)
     return None
 
 
+def _edges_of(data) -> Optional[torch.Tensor]:
+    try:
+        return data[KEY.EDGE_IDX]
+    except (KeyError, AttributeError, TypeError, IndexError):
+        return None
+
+
 def _unpad_hook(model, args, out):
     st = model.__dict__['_mps']
+    # out is None when the forward raised: the caller's graph (padded in place) is
+    # unpadded as well
+    data = out if out is not None else (args[0] if args else None)
+    edge_idx = _edges_of(data)
     if st.plan is not None:
-        st.plan.drop_caches()  # knot coordinates of this graph: 8 bytes per edge
-    if out is None:  # the forward raised: _pad_hook unpads the graph if it returns
-        return None
-    n_real = real_edges(out[KEY.EDGE_IDX])
+        # the caches of this call's graph (knot coordinates: 8 bytes per edge)
+        st.plan.drop_caches(edge_idx)
+    n_real = None if edge_idx is None else real_edges(edge_idx)
     if n_real is not None:
-        unpad(out, n_real)
+        unpad(data, n_real)
     return None

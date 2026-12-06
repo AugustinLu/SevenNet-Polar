@@ -859,8 +859,10 @@ class EdgeCsr:
         dperm, doffs = csr(idx[0])
         sperm, soffs = csr(idx[1])
         self.__dict__.update(
-            src=idx[1].to(torch.int32),
-            dst=idx[0].to(torch.int32),
+            # own copies: an int32 edge list edited in place later must not change
+            # a plan already given out
+            src=idx[1].to(torch.int32, copy=True),
+            dst=idx[0].to(torch.int32, copy=True),
             dperm=dperm,
             doffs=doffs,
             sperm=sperm,
@@ -918,12 +920,15 @@ class EdgePlan:
             self._csr, self._key = csr, key
         return csr
 
-    def drop_caches(self) -> None:
+    def drop_caches(self, edge_idx: Optional[torch.Tensor] = None) -> None:
         """Empty the cache of the last EdgeCsr (knot coordinates, chunk plans: up to
-        8 bytes per edge) at the end of a call. A call still running on that graph
-        only computes them again."""
-        csr = self._csr
-        if csr is not None:
+        8 bytes per edge) at the end of a call on edge_idx, only if that EdgeCsr is
+        edge_idx's: another call's graph keeps its cache. None: whatever the last
+        graph is. A call whose EdgeCsr was replaced by another graph's (a call made
+        inside it) gets a new one, and computes its caches again."""
+        with self._lock:
+            csr, key = self._csr, self._key
+        if csr is not None and (edge_idx is None or key[0] is edge_idx):
             csr.cache.clear()
 
     @property
@@ -931,12 +936,14 @@ class EdgePlan:
         """The EdgeCsr of the last graph (for inspection)."""
         return self._csr
 
-    def __getstate__(self):  # deepcopy / pickle: everything but the lock
-        return {k: v for k, v in self.__dict__.items() if k != '_lock'}
+    def __getstate__(self):
+        # deepcopy / pickle: an empty cache (it is rebuilt at the next call; the
+        # knot coordinates hold a weak reference, which cannot be pickled)
+        return {}
 
     def __setstate__(self, state):
-        self.__dict__.update(state)
-        self._lock = threading.Lock()
+        # also for a plan pickled by an older version, whatever its attributes
+        self.__init__()
 
 
 # ---- uvu convolution: launches ----------------------------------------------------

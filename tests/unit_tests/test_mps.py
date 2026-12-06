@@ -1010,6 +1010,55 @@ def test_edge_plan_snapshot_is_not_changed_by_a_later_graph():
     assert twin.get(b_idx, 3).dst.cpu().tolist() == [2, 2, 0, 1]
 
 
+@needs_mps
+def test_edge_plan_keeps_its_own_copy_of_an_int32_edge_list():
+    from sevenn.mps.kernels import EdgePlan
+
+    idx = torch.tensor([[0, 1, 0], [1, 0, 2]], dtype=torch.int32, device='mps')
+    a = EdgePlan().get(idx, 3)
+    idx[0, 0] = 1  # edited in place after the plan was given out
+    assert a.dst.cpu().tolist() == [0, 1, 0] and a.src.cpu().tolist() == [1, 0, 2]
+
+
+def test_edge_plan_pickles_empty_and_loads_older_state():
+    """A copied or pickled plan starts empty (the knot coordinates hold a weak
+    reference); a plan pickled by 0.3.5 (other attributes) loads as an empty one."""
+    import pickle
+    import weakref
+
+    from sevenn.mps.kernels import EdgePlan
+
+    idx = torch.tensor([[0, 1, 1], [1, 0, 2]])
+    p = EdgePlan()
+    r = torch.zeros(3)
+    p.get(idx, 3).cache['table_coords'] = (weakref.ref(r),)
+    q = pickle.loads(pickle.dumps(p))
+    assert q.last is None and q.get(idx, 3).dst.tolist() == [0, 1, 1]
+    old = EdgePlan.__new__(EdgePlan)
+    old.__setstate__(
+        {'edge_idx': None, 'version': -1, 'num_nodes': -1, 'expect_padded': None}
+    )
+    old.drop_caches()
+    assert old.last is None and old.get(idx, 3).num_edges == 3
+
+
+def test_edge_plan_drops_only_the_cache_of_the_given_graph():
+    from sevenn.mps.kernels import EdgePlan
+
+    a_idx = torch.tensor([[0, 1], [1, 0]])
+    b_idx = torch.tensor([[0, 2], [2, 0]])
+    p = EdgePlan()
+    a, b = p.get(a_idx, 3), p.get(b_idx, 3)
+    a.cache['x'], b.cache['x'] = 1, 2
+    p.drop_caches(a_idx)  # a call on A ends while B is the last graph
+    assert b.cache == {'x': 2}
+    p.drop_caches(b_idx)
+    assert b.cache == {}
+    p.get(a_idx, 3).cache['x'] = 3
+    p.drop_caches()  # no graph given: the last one
+    assert p.last.cache == {}
+
+
 def _two_graphs_of_one_size():
     """Two graphs with the same atoms and, once padded to 256, the same edges, but
     different connectivity."""
@@ -1958,7 +2007,8 @@ def test_the_same_graph_after_a_failed_call_is_not_padded_twice():
     model.forward = boom
     with pytest.raises(RuntimeError, match='boom'):
         model(graph)
-    assert int(graph[KEY.EDGE_IDX].shape[1]) > n  # left padded by the failure
+    # the forward hook (run after a failure too) unpadded the caller's graph
+    assert int(graph[KEY.EDGE_IDX].shape[1]) == n
     model.forward = good
     out = model(graph)
     assert int(out[KEY.EDGE_IDX].shape[1]) == n
