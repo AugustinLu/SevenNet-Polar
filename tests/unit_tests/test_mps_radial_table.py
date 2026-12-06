@@ -160,7 +160,7 @@ def test_calculator_radial_table_with_padding_and_chunking_switch(monkeypatch):
                 rep['conv_radial_table'] == 3
                 and rep.get('conv_radial_chunked', 0) == 0
             )
-            plan = calc.model._mps_plan
+            plan = calc.model._mps_plan.last
             assert plan.num_real < plan.num_edges  # padded
     for r in res[1:]:
         _close(res[0], r)
@@ -322,7 +322,7 @@ def test_table_backward_in_chunks_of_edges_equals_one_launch(monkeypatch):
         a = at.copy()
         a.calc = calc
         res = {'f': torch.tensor(a.get_forces()), 's': torch.tensor(a.get_stress())}
-        plan = calc.model._mps_plan
+        plan = calc.model._mps_plan.last
         assert plan.num_real < plan.num_edges  # padded
         return res, plan.num_edges
 
@@ -700,9 +700,7 @@ def test_table_caches_follow_the_tensors_and_the_model():
             a = at.copy()
             a.calc = c
             assert abs(a.get_forces() - f).max() < 1e-5
-            assert (
-                '_table_coords' not in c.model._mps_plan.__dict__
-            )  # dropped by finish()
+            assert not c.model._mps_plan.last.cache  # dropped after the call
     table = calcs[0].model._modules['0_convolution'].weight_nn
     rows = mps_opt._table_rows(table)
     assert mps_opt._table_rows(table) is rows
@@ -877,7 +875,7 @@ def test_default_rule_equals_the_explicit_request_and_mixed_models_compute_right
         1.0, float(f_ex.abs().max())
     )
     # without padding too, the forward hook drops the knot coordinates of the call
-    assert '_table_coords' not in mixed.model._mps_plan.__dict__
+    assert not mixed.model._mps_plan.last.cache
 
 
 @needs_mps
@@ -980,7 +978,7 @@ def test_table_coordinates_once_per_call_and_the_model_stays_copyable(monkeypatc
     _forces(calc)
     assert len(calls) == 1
     out = _run(calc.model, _graph())  # a direct call, not through the calculator
-    assert out and '_table_coords' not in calc.model._mps_plan.__dict__
+    assert out and not calc.model._mps_plan.last.cache
     copy.deepcopy(calc.model)
 
 
@@ -1410,7 +1408,7 @@ def test_knot_coordinates_dropped_after_a_forward_that_raised(monkeypatch):
     for _ in range(2):
         with pytest.raises(RuntimeError, match='kernel failed'):
             _run(calc.model, graph)
-        assert '_table_coords' not in calc.model._mps_plan.__dict__
+        assert not calc.model._mps_plan.last.cache
     monkeypatch.undo()
     _close(ref, _run(calc.model, graph))
     assert float((_forces(calc) - f0).abs().max()) < 1e-6

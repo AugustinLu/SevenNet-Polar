@@ -33,6 +33,14 @@ Fixes: `e3gnn/parallel` with CUDA-aware MPI, and safety fixes for the radial tab
   returned no model, so only direct callers saw this.
 - **Apple GPU**: the knot coordinates of a call (8 bytes per edge) are also dropped after a
   forward pass that raised an error.
+- **Apple GPU, two calls on one prepared model at the same time**: the edge plan a forward
+  pass gets (the sorted edge list its convolutions share) is now built once and never changed,
+  and the count of pad edges travels with the padded edge list instead of being kept on the
+  model; the chunked radial weights keep their chunk plans per graph too. Before, a call made
+  while another was running on the same model (from a hook, or from another thread) rebuilt
+  the plan in place, and the first call's next convolution used the other graph's edges when
+  the atom and padded edge counts were the same: wrong energy, forces and stress, with no
+  error. One call after another, as in MD and the calculator, was not affected.
 
 ## [SevenNet-Polar 0.3.5] - 2026-12-02
 Radial networks as tables on the Apple GPU, for inference, by default for checkpoints.

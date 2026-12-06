@@ -62,7 +62,7 @@ from e3nn.nn import FullyConnectedNet
 
 from sevenn.nn.radial_table import RadialTable
 
-from .kernels import EdgePlan, _uvu_adj_x, _uvu_adj_yw, _uvu_fwd
+from .kernels import EdgeCsr, _uvu_adj_x, _uvu_adj_yw, _uvu_fwd
 from .modules import FusedConvolution
 from .radial import (
     FusedRadial,
@@ -320,9 +320,6 @@ class _ChunkedUvuNet(torch.autograd.Function):
         return (xbar, ybar, bbar, None, None, None, None, *Wbar)
 
 
-# chunk plans of the last graph per chunk size, shared by the convolutions of one
-# call
-_plans: Dict[object, object] = {}
 _budget: Dict[str, int] = {
     'total': 0,
     'left': 0,
@@ -330,12 +327,11 @@ _budget: Dict[str, int] = {
 }  # 'auto' mode, reset by the first convolution of a call
 
 
-def _chunk_plans(edge_idx, num_nodes: int, num_real: int, chunk: int, K) -> List:
-    graph = (edge_idx._version, num_nodes, num_real)
-    old: Optional[tuple] = _plans.get('graph')  # type: ignore[assignment]
-    if old is None or old[0] is not edge_idx or old[1:] != graph:
-        _plans.clear()
-        _plans['graph'] = (edge_idx,) + graph
+def _chunk_plans(
+    edge_idx, csr: EdgeCsr, num_nodes: int, num_real: int, chunk: int, K
+) -> List:
+    """The EdgeCsr of each chunk of the real edges, kept in the cache of csr (the
+    graph's EdgeCsr): shared by the convolutions of a call, and by nothing else."""
     # checked for every convolution (its K), also when the plans of this chunk size
     # are cached
     if num_nodes * max(K.nx, K.nout) >= 2**31:
@@ -348,18 +344,21 @@ def _chunk_plans(edge_idx, num_nodes: int, num_real: int, chunk: int, K) -> List
             'graph too large for the fused kernels (32-bit indices), use a smaller '
             'chunk'
         )
-    if chunk not in _plans:
-        _plans[chunk] = [
+    key = ('chunks', chunk, num_real)
+    plans = csr.cache.get(key)
+    if plans is None:
+        plans = [
             (
                 a,
                 min(num_real, a + chunk),
-                EdgePlan()
-                .get(edge_idx[:, a : min(num_real, a + chunk)], num_nodes)
-                .__dict__.copy(),
+                EdgeCsr(
+                    edge_idx[:, a : min(num_real, a + chunk)], num_nodes
+                ).kernel_args(),
             )
             for a in range(0, num_real, chunk)
         ]
-    return _plans[chunk]  # type: ignore[return-value]
+        csr.cache[key] = plans
+    return plans
 
 
 def _bytes_per_edge(net) -> int:
@@ -423,7 +422,7 @@ class ChunkedConvolution(FusedConvolution):
         elif plan.num_real <= chunk:
             return FusedConvolution.forward(self, data)
         plans = _chunk_plans(
-            edge_idx, x.shape[0], int(plan.num_real), chunk, self._kernels
+            edge_idx, plan, x.shape[0], int(plan.num_real), chunk, self._kernels
         )
         spec = radial_layers(self.weight_nn) if self.whole_network else None
         if (

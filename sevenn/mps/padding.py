@@ -6,9 +6,9 @@ padding a training process grows by one to two gigabytes a minute.
 Pad edges go from atom 0 to atom 0 with vector (cutoff, 0, 0), after the real edges.
 The cutoff function vanishes there, so their radial weights are exactly zero
 (padding_is_safe checks this on the actual model), and the fused kernels do not
-visit them at all (the edge plan is told how many edges are real). Energy, forces,
-stress, every other output and every gradient are those of the real edges; unpad()
-drops the pad edges from the outputs.
+visit them at all (the padded edge list notes how many edges are real). Energy,
+forces, stress, every other output and every gradient are those of the real edges;
+unpad() drops the pad edges from the outputs.
 """
 
 import warnings
@@ -18,6 +18,8 @@ import torch
 
 import sevenn._keys as KEY
 from sevenn.nn.radial_table import RadialTable
+
+from .kernels import mark_pad_edges
 
 
 def _is_edge_key(key: str) -> bool:
@@ -32,10 +34,12 @@ def _is_edge_key(key: str) -> bool:
     ) or key.startswith('edge_')
 
 
-def pad(data, cutoff: float, bucket: int, plan) -> Optional[int]:
+def pad(data, cutoff: float, bucket: int) -> Optional[int]:
     """Pad the edges of `data` (a graph or a batch, in place) to a multiple of
-    `bucket` and tell the edge plan. Returns the number of real edges, or None if
-    nothing was padded."""
+    `bucket`, and note the number of real edges on the new edge_index tensor
+    (kernels.mark_pad_edges): the fused convolutions skip the pad edges of that
+    tensor only, so the note cannot reach another graph. Returns the number of real
+    edges, or None if nothing was padded."""
     idx = data[KEY.EDGE_IDX]
     n_real = int(idx.shape[1])
     n_pad = (-n_real) % bucket if bucket > 1 else 0
@@ -55,8 +59,9 @@ def pad(data, cutoff: float, bucket: int, plan) -> Optional[int]:
         if key == KEY.EDGE_VEC:
             filler[:, 0] = cutoff
         data[key] = torch.cat([t, filler], 0)
-    data[KEY.EDGE_IDX] = torch.cat([idx, idx.new_zeros((2, n_pad))], 1)
-    plan.expect_padded = (n_real, n_real + n_pad)
+    padded = torch.cat([idx, idx.new_zeros((2, n_pad))], 1)
+    mark_pad_edges(padded, n_real)
+    data[KEY.EDGE_IDX] = padded
     return n_real
 
 

@@ -34,6 +34,7 @@ the model runs PyTorch operations, which need not be bitwise reproducible on the
 """
 
 import copy
+import threading
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -800,33 +801,34 @@ class FusedTP:
         self.src_tab = generate_msl(tp, spec=spec, layout=L, table=True)
 
 
-class EdgePlan:
-    """CSR views of the edge list: edges per destination and per source, without pad
+# the number of real edges of a padded edge list, kept on that tensor (see
+# mark_pad_edges): it travels with the graph, so no other call can see it
+_PAD_ATTR = '_mps_real_edges'
+
+
+def mark_pad_edges(edge_idx: torch.Tensor, num_real: int) -> None:
+    """Note on edge_idx that its edges from num_real on are pad edges (all zero). An
+    in-place change of edge_idx (a new version) drops the note."""
+    setattr(edge_idx, _PAD_ATTR, (int(num_real), edge_idx._version))
+
+
+def real_edges(edge_idx: torch.Tensor) -> Optional[int]:
+    """The num_real given to mark_pad_edges, or None (no note, or edge_idx changed in
+    place since)."""
+    note = getattr(edge_idx, _PAD_ATTR, None)
+    if note is None or note[1] != edge_idx._version:
+        return None
+    return note[0]
+
+
+class EdgeCsr:
+    """CSR views of one edge list: edges per destination and per source, without pad
     edges at the end. edge_idx[0] is the destination of a message and edge_idx[1] its
-    source, as in IrrepsConvolution. One plan per edge tensor: a new tensor (object
-    identity) or an in-place change (version) gives a new plan.
+    source, as in IrrepsConvolution. Built once and never changed (attributes cannot
+    be set): a forward and its backward keep the graph they started with, whatever
+    other calls on the same model do."""
 
-    """
-
-    def __init__(self):
-        self.edge_idx = None
-        self.version = -1
-        self.num_nodes = -1
-        self.expect_padded: Optional[tuple] = (
-            # (real, total) edges of the next graph, set by the owner of padding
-            None
-        )
-
-    def get(self, edge_idx: torch.Tensor, num_nodes: int) -> 'EdgePlan':
-        if (
-            edge_idx is not self.edge_idx
-            or edge_idx._version != self.version
-            or num_nodes != self.num_nodes
-        ):
-            self._build(edge_idx, num_nodes)
-        return self
-
-    def _build(self, edge_idx, num_nodes):
+    def __init__(self, edge_idx: torch.Tensor, num_nodes: int):
         # Built where the edges are (the GPU in use): a stable sort orders the edges
         # by destination and by source, and a binary search gives the offsets. Only
         # three numbers for the checks below go to the CPU, so the edge list is not
@@ -834,21 +836,19 @@ class EdgePlan:
         idx = edge_idx.detach()
         device = idx.device
         num_edges = int(idx.shape[1])
-        expected = self.expect_padded
-        # a stale announcement, e.g. after a failed call, must not cut edges off
-        # another graph: the tail must be the announced pad edges (all zero)
-        pad = expected is not None and expected[1] == num_edges
+        expected = real_edges(edge_idx)
+        # the tail must be the announced pad edges (all zero), or nothing is cut off
+        pad = expected is not None and 0 <= expected <= num_edges
         tail = 0
         if num_edges:
             parts = [idx.min(), idx.max()]
             if pad:
-                parts.append(idx[:, expected[0] :].any().to(idx.dtype))
+                parts.append(idx[:, expected:].any().to(idx.dtype))
             checks = torch.stack(parts).cpu().tolist()
             if checks[0] < 0 or checks[1] >= num_nodes:
                 raise ValueError(f'edge index out of range for {num_nodes} atoms')
             tail = checks[2] if pad else 0
-        self.expect_padded = None
-        num_real = expected[0] if pad and not tail else num_edges
+        num_real = expected if pad and not tail else num_edges
         bounds = torch.arange(num_nodes + 1, device=device, dtype=idx.dtype)
 
         def csr(key):
@@ -856,16 +856,87 @@ class EdgePlan:
             offs = torch.searchsorted(ordered, bounds)  # edges with key < node
             return perm.to(torch.int32), offs.to(torch.int32)
 
-        self.src = idx[1].to(torch.int32)
-        self.dst = idx[0].to(torch.int32)
-        self.dperm, self.doffs = csr(idx[0])
-        self.sperm, self.soffs = csr(idx[1])
-        self.num_edges, self.num_real, self.num_nodes = (
-            num_edges,
-            int(num_real),
-            int(num_nodes),
+        dperm, doffs = csr(idx[0])
+        sperm, soffs = csr(idx[1])
+        self.__dict__.update(
+            src=idx[1].to(torch.int32),
+            dst=idx[0].to(torch.int32),
+            dperm=dperm,
+            doffs=doffs,
+            sperm=sperm,
+            soffs=soffs,
+            num_edges=num_edges,
+            num_real=int(num_real),
+            num_nodes=int(num_nodes),
+            # per-graph cache, not passed to the kernels: the radial-table knot
+            # coordinates (modules._table_conv) and the chunk plans
+            # (chunked._chunk_plans) of this graph
+            cache={},
         )
-        self.edge_idx, self.version = edge_idx, edge_idx._version
+
+    def kernel_args(self) -> Dict:
+        """The CSR arrays and counts, as the launch functions take them."""
+        return {k: v for k, v in self.__dict__.items() if k != 'cache'}
+
+    def __setattr__(self, name, value):
+        raise AttributeError('an EdgeCsr is read-only: build a new one')
+
+    def __delattr__(self, name):
+        raise AttributeError('an EdgeCsr is read-only')
+
+
+class EdgePlan:
+    """The last EdgeCsr of a prepared model (one per model, shared by its
+    convolutions, so that they sort the edges once per graph). get() returns the
+    cached EdgeCsr for the same tensor (object identity), version, node count and
+    pad note, else a new one. A returned EdgeCsr is never changed, so two calls on
+    one model (threads, or a call made from inside another) cannot swap graphs: each
+    keeps the one it got.
+
+    Writes that PyTorch does not count as a new version (through .data, the storage,
+    or a DLPack alias) are not seen; checking the contents would cost a GPU-to-CPU
+    sync per convolution. An edge tensor on the Apple GPU cannot share memory with a
+    NumPy array (.to('mps') copies)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._csr: Optional[EdgeCsr] = None
+        self._key = None  # (edge_idx, its version, node count, real edges)
+
+    def get(self, edge_idx: torch.Tensor, num_nodes: int) -> EdgeCsr:
+        key = (edge_idx, edge_idx._version, int(num_nodes), real_edges(edge_idx))
+        with self._lock:
+            csr, old = self._csr, self._key
+        if (
+            csr is not None
+            and old[0] is key[0]
+            and old[1:] == key[1:]
+        ):
+            return csr
+        csr = EdgeCsr(edge_idx, num_nodes)
+        with self._lock:
+            self._csr, self._key = csr, key
+        return csr
+
+    def drop_caches(self) -> None:
+        """Empty the cache of the last EdgeCsr (knot coordinates, chunk plans: up to
+        8 bytes per edge) at the end of a call. A call still running on that graph
+        only computes them again."""
+        csr = self._csr
+        if csr is not None:
+            csr.cache.clear()
+
+    @property
+    def last(self) -> Optional[EdgeCsr]:
+        """The EdgeCsr of the last graph (for inspection)."""
+        return self._csr
+
+    def __getstate__(self):  # deepcopy / pickle: everything but the lock
+        return {k: v for k, v in self.__dict__.items() if k != '_lock'}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
 
 
 # ---- uvu convolution: launches ----------------------------------------------------
@@ -1161,7 +1232,7 @@ class FusedUvu(_UvuFwd):
     any order."""
 
     @staticmethod
-    def forward(ctx, x, y, w, K: FusedTP, plan: EdgePlan):
+    def forward(ctx, x, y, w, K: FusedTP, plan: EdgeCsr):
         # the kernels index with 32-bit integers
         _check_int32(
             'convolution kernel',
@@ -1174,11 +1245,11 @@ class FusedUvu(_UvuFwd):
             (y, (plan.num_edges, K.ny)),
             (w, (plan.num_edges, K.nw)),
         )
-        # the plan object may be rebuilt before a later backward. The inputs are
-        # saved as given: a contiguous copy made here would not be connected to the
-        # caller's graph, and higher derivatives through it would be lost; the
+        # the EdgeCsr is never changed, so the backward sees this graph. The inputs
+        # are saved as given: a contiguous copy made here would not be connected to
+        # the caller's graph, and higher derivatives through it would be lost; the
         # launches make their own contiguous copies.
-        return _UvuFwd.forward(ctx, x, y, w, K, plan.__dict__.copy())
+        return _UvuFwd.forward(ctx, x, y, w, K, plan.kernel_args())
 
 
 # ---- uvu convolution with the weights read from a radial table (eval) -------------
@@ -1258,7 +1329,7 @@ class TableUvu(torch.autograd.Function):
     r; no gradient to the table. kk, tt: see table_coords."""
 
     @staticmethod
-    def forward(ctx, x, y, r, tab, kk, tt, inv_h: float, K: FusedTP, plan: EdgePlan):
+    def forward(ctx, x, y, r, tab, kk, tt, inv_h: float, K: FusedTP, plan: EdgeCsr):
         # 32-bit indices: per-edge inputs, node features, the table, and the y/w
         # temporaries of one chunk of edges
         _check_int32(
@@ -1292,7 +1363,7 @@ class TableUvu(torch.autograd.Function):
             )
         # kk values are trusted (no GPU sync per call): table_coords keeps them in
         # range
-        p = {k: v for k, v in plan.__dict__.items() if k != '_table_coords'}
+        p = plan.kernel_args()
         ctx.save_for_backward(x, y, tab, kk, tt)
         ctx.K, ctx.p, ctx.inv_h = K, p, inv_h
         return _tab_fwd(x, y, tab, kk, tt, K, p)
